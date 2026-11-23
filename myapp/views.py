@@ -3443,7 +3443,7 @@ def get_hero_banners(request):
 
 @api_view(["GET"])
 def get_promo_banners(request):
-    banners = PromoBanner.objects.filter(is_active=True)
+    banners = PromoBanner.objects.filter(is_active=True).order_by("id")
     serializer = PromoBannerSerializer(banners, many=True)
     return Response(serializer.data)
 
