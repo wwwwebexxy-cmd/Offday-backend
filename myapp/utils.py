@@ -328,11 +328,11 @@ def get_minimum_spend_offer_summary(subtotal):
 
 
 def apply_combo_offers(cart_items, unit_prices):
-    """Apply active two-product combo prices to matching cart quantities.
+    """Apply active two-product combo deals to matching cart quantities.
 
     ``unit_prices`` contains each line's price after standard offers and any
-    eligible cart promotion. A combo replaces that pair's current combined
-    price only when it is cheaper, so it cannot increase a customer's total.
+    eligible cart promotion. A combo may set a pair price or discount that
+    pair by a percentage; it is applied only when it saves money.
     """
     from .models import Offer
 
@@ -359,6 +359,15 @@ def apply_combo_offers(cart_items, unit_prices):
             key=lambda item: (-Decimal(str(unit_prices.get(item.pk, 0))), item.pk)
         )
 
+    def combo_saving(offer, pair_price):
+        if offer.discount_type == Offer.DISCOUNT_PERCENTAGE:
+            percentage = Decimal(str(offer.discount_percentage or 0))
+            return (pair_price * percentage / Decimal("100")).quantize(Decimal("0.01"))
+        return max(
+            pair_price - Decimal(str(offer.combo_price or 0)),
+            Decimal("0.00"),
+        )
+
     today = timezone.now().date()
     offers = list(
         Offer.objects.filter(
@@ -383,15 +392,16 @@ def apply_combo_offers(cart_items, unit_prices):
             continue
         left_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[0]])
         right_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[1]])
-        possible_savings = max(
-            left_price + right_price - Decimal(str(offer.combo_price or 0)),
-            Decimal("0.00"),
-        ) * min(total_quantity_by_product[pair_ids[0]], total_quantity_by_product[pair_ids[1]])
+        pair_price = left_price + right_price
+        possible_savings = combo_saving(offer, pair_price) * min(
+            total_quantity_by_product[pair_ids[0]],
+            total_quantity_by_product[pair_ids[1]],
+        )
         candidates.append((offer, pair_ids, possible_savings))
 
     # Prefer the combo that saves the most for this cart. If multiple active
-    # offers target the same pair, use the one with the lowest configured price.
-    candidates.sort(key=lambda row: (-row[2], Decimal(str(row[0].combo_price or 0)), -row[0].pk))
+    # offers save the same amount, use the most recently created one.
+    candidates.sort(key=lambda row: (-row[2], -row[0].pk))
     used_pairs = set()
     applied_offers = []
     for offer, pair_ids, _possible_savings in candidates:
@@ -419,12 +429,11 @@ def apply_combo_offers(cart_items, unit_prices):
             left_price = Decimal(str(unit_prices.get(left_item.pk, 0))).quantize(Decimal("0.01"))
             right_price = Decimal(str(unit_prices.get(right_item.pk, 0))).quantize(Decimal("0.01"))
             pair_price = left_price + right_price
-            combo_price = Decimal(str(offer.combo_price or 0)).quantize(Decimal("0.01"))
-            if pair_price <= combo_price:
+            saving_per_pair = combo_saving(offer, pair_price)
+            if saving_per_pair <= 0 or pair_price <= 0:
                 break
 
             matched_quantity = min(left_remaining, right_remaining)
-            saving_per_pair = pair_price - combo_price
             left_saving_per_unit = (saving_per_pair * left_price / pair_price).quantize(Decimal("0.01"))
             right_saving_per_unit = saving_per_pair - left_saving_per_unit
             left_saving = left_saving_per_unit * matched_quantity

@@ -852,6 +852,9 @@ class OfferSerializer(serializers.ModelSerializer):
                     except (TypeError, ValueError):
                         parsed = [value]
                     data[relation_name] = parsed if isinstance(parsed, list) else [parsed]
+        for optional_amount in ("combo_price", "discount_percentage", "fixed_amount", "minimum_spend"):
+            if data.get(optional_amount) == "":
+                data[optional_amount] = None
         if "discount_type" in data:
             discount_type = str(data["discount_type"]).upper()
             if discount_type in {"FIXED_AMOUNT", "FIXED AMOUNT"}:
@@ -859,10 +862,17 @@ class OfferSerializer(serializers.ModelSerializer):
             elif discount_type == "PERCENTAGE_DISCOUNT":
                 data["discount_type"] = Offer.DISCOUNT_PERCENTAGE
         if "discount_value" in data:
+            offer_type = str(
+                data.get("offer_type", getattr(self.instance, "offer_type", Offer.STANDARD))
+            ).upper()
             discount_type = str(
                 data.get(
                     "discount_type",
-                    getattr(self.instance, "discount_type", Offer.DISCOUNT_PERCENTAGE),
+                    getattr(
+                        self.instance,
+                        "discount_type",
+                        Offer.DISCOUNT_FIXED if offer_type == Offer.COMBO else Offer.DISCOUNT_PERCENTAGE,
+                    ),
                 )
             ).upper()
             value_field = (
@@ -928,17 +938,38 @@ class OfferSerializer(serializers.ModelSerializer):
                 {"variants": "Minimum spend offers apply to the whole cart, not selected variants."}
             )
         if offer_type == Offer.COMBO:
-            combo_price = attrs.get(
-                "combo_price",
-                getattr(instance, "combo_price", None),
+            combo_discount_type = attrs.get(
+                "discount_type",
+                getattr(instance, "discount_type", Offer.DISCOUNT_FIXED),
             )
-            if combo_price is None or combo_price <= 0:
-                raise serializers.ValidationError(
-                    {"combo_price": "Enter a combo price greater than 0."}
+            if combo_discount_type == Offer.DISCOUNT_PERCENTAGE:
+                percentage = attrs.get(
+                    "discount_percentage",
+                    getattr(instance, "discount_percentage", None),
                 )
-            attrs["combo_price"] = combo_price
-            attrs["discount_type"] = Offer.DISCOUNT_FIXED
-            attrs["discount_percentage"] = None
+                if percentage is None or percentage <= 0 or percentage > 100:
+                    raise serializers.ValidationError(
+                        {"discount_percentage": "Percentage must be greater than 0 and at most 100."}
+                    )
+                attrs["discount_type"] = Offer.DISCOUNT_PERCENTAGE
+                attrs["discount_percentage"] = percentage
+                attrs["combo_price"] = None
+            elif combo_discount_type == Offer.DISCOUNT_FIXED:
+                combo_price = attrs.get(
+                    "combo_price",
+                    getattr(instance, "combo_price", None),
+                )
+                if combo_price is None or combo_price <= 0:
+                    raise serializers.ValidationError(
+                        {"combo_price": "Enter a combo price greater than 0."}
+                    )
+                attrs["discount_type"] = Offer.DISCOUNT_FIXED
+                attrs["combo_price"] = combo_price
+                attrs["discount_percentage"] = None
+            else:
+                raise serializers.ValidationError(
+                    {"discount_type": "Choose a percentage discount or fixed combo price."}
+                )
             attrs["fixed_amount"] = None
             attrs["minimum_spend"] = None
         elif offer_type == Offer.MINIMUM_SPEND:
@@ -996,6 +1027,8 @@ class OfferSerializer(serializers.ModelSerializer):
         return attrs
 
     def get_discount_value(self, obj):
+        if obj.offer_type == Offer.COMBO and obj.discount_type == Offer.DISCOUNT_FIXED:
+            return obj.combo_price
         return obj.fixed_amount if obj.discount_type == Offer.DISCOUNT_FIXED else obj.discount_percentage
         
 class OrderItemSerializer(
@@ -1625,6 +1658,8 @@ class ProductSerializer(serializers.ModelSerializer):
                 "title": offer.title,
                 "description": offer.description,
                 "combo_price": offer.combo_price,
+                "discount_type": offer.discount_type,
+                "discount_percentage": offer.discount_percentage,
                 "other_product": {
                     "id": other_product.pk,
                     "name": other_product.name,

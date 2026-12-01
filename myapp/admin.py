@@ -81,8 +81,10 @@ class OfferAdmin(admin.ModelAdmin):
 
     list_display = (
         "title",
+        "offer_type",
         "discount_type",
         "discount_percentage",
+        "combo_price",
         "fixed_amount",
         "is_active"
     )

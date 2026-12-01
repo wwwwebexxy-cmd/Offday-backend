@@ -224,6 +224,15 @@ class Offer(models.Model):
                         minimum_spend__isnull=True,
                     )
                     | models.Q(
+                        offer_type="COMBO",
+                        discount_type="PERCENTAGE",
+                        discount_percentage__gt=0,
+                        discount_percentage__lte=100,
+                        fixed_amount__isnull=True,
+                        combo_price__isnull=True,
+                        minimum_spend__isnull=True,
+                    )
+                    | models.Q(
                         offer_type="MINIMUM_SPEND",
                         discount_type="PERCENTAGE",
                         discount_percentage__gt=0,
@@ -253,14 +262,20 @@ class Offer(models.Model):
         if self.offer_type == self.COMBO:
             if self.minimum_spend is not None:
                 errors["minimum_spend"] = "Minimum spend must be empty for a combo offer."
-            if self.combo_price is None or self.combo_price <= 0:
-                errors["combo_price"] = "Combo price must be greater than 0."
-            if self.discount_type != self.DISCOUNT_FIXED:
-                errors["discount_type"] = "Combo offers use a fixed combo price."
-            if self.discount_percentage is not None:
-                errors["discount_percentage"] = "Standard discount fields must be empty for a combo offer."
             if self.fixed_amount is not None:
                 errors["fixed_amount"] = "Standard discount fields must be empty for a combo offer."
+            if self.discount_type == self.DISCOUNT_PERCENTAGE:
+                if self.discount_percentage is None or not (0 < self.discount_percentage <= 100):
+                    errors["discount_percentage"] = "Percentage must be greater than 0 and at most 100."
+                if self.combo_price is not None:
+                    errors["combo_price"] = "Combo price must be empty for a percentage combo offer."
+            elif self.discount_type == self.DISCOUNT_FIXED:
+                if self.combo_price is None or self.combo_price <= 0:
+                    errors["combo_price"] = "Combo price must be greater than 0."
+                if self.discount_percentage is not None:
+                    errors["discount_percentage"] = "Percentage must be empty for a fixed-price combo offer."
+            else:
+                errors["discount_type"] = "Choose a percentage discount or fixed combo price."
         elif self.offer_type not in {self.STANDARD, self.MINIMUM_SPEND}:
             errors["offer_type"] = "Select a standard, combo, or minimum spend offer."
         else:
