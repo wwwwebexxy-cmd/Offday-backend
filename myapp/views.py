@@ -1603,9 +1603,16 @@ def add_to_cart(request):
     selections = _related_selection_items(request.data.get("related_products"))
     main_variant_id = request.data.get("variant")
     source_product_id = request.data.get("source_product", request.data.get("source_product_id"))
+    combo_offer_id = request.data.get("combo_offer_id")
+    combo_added = False
+    combo_offer_title = None
+    combo_partner_product_id = None
     main_added = False
 
     try:
+        if combo_offer_id and not main_variant_id:
+            raise CartAddError("Select the main product option before adding this combo.")
+
         if main_variant_id:
             main_quantity = _cart_quantity(request.data.get("quantity", 1))
             main_variant, _, _ = _resolve_cart_variant(
@@ -1614,6 +1621,51 @@ def add_to_cart(request):
                 main_quantity,
             )
             source_product = main_variant.product
+            combo_partner = None
+            if combo_offer_id:
+                today = timezone.now().date()
+                try:
+                    combo_offer = (
+                        Offer.objects.filter(
+                            pk=int(combo_offer_id),
+                            offer_type=Offer.COMBO,
+                            products__pk=source_product.pk,
+                            is_active=True,
+                            start_date__lte=today,
+                            end_date__gte=today,
+                        )
+                        .prefetch_related("products")
+                        .first()
+                    )
+                except (TypeError, ValueError):
+                    combo_offer = None
+                if not combo_offer:
+                    raise CartAddError("This combo offer is no longer available.")
+
+                combo_products = list(combo_offer.products.all())
+                combo_partner = next(
+                    (product for product in combo_products if product.pk != source_product.pk),
+                    None,
+                )
+                if (
+                    len(combo_products) != 2
+                    or not source_product.is_active
+                    or not combo_partner
+                    or not combo_partner.is_active
+                ):
+                    raise CartAddError("This combo offer is no longer available.")
+
+                partner_variant_id = request.data.get("combo_variant")
+                partner_variant_unit_id = request.data.get("combo_variant_size")
+                partner_variant, partner_unit, _ = _resolve_cart_variant(
+                    partner_variant_id,
+                    partner_variant_unit_id,
+                    main_quantity,
+                    require_variant_unit=True,
+                )
+                if partner_variant.product_id != combo_partner.pk:
+                    raise CartAddError("The selected option does not belong to the combo product.")
+
             _add_cart_line(
                 request.user,
                 main_variant_id,
@@ -1621,6 +1673,17 @@ def add_to_cart(request):
                 main_quantity,
             )
             main_added = True
+            if combo_partner:
+                _add_cart_line(
+                    request.user,
+                    partner_variant.id,
+                    partner_unit.id if partner_unit else None,
+                    main_quantity,
+                    require_variant_unit=True,
+                )
+                combo_added = True
+                combo_offer_title = combo_offer.title
+                combo_partner_product_id = combo_partner.pk
         else:
             if not source_product_id:
                 raise CartAddError("Variant is required")
@@ -1641,6 +1704,8 @@ def add_to_cart(request):
             selections,
         ) if selections else ([], [])
     except CartAddError as error:
+        if combo_offer_id:
+            transaction.set_rollback(True)
         payload = {"message": error.message}
         if error.code:
             payload["error_code"] = error.code
@@ -1649,7 +1714,7 @@ def add_to_cart(request):
     from .related_products import get_related_products
 
     response = {
-        "message": "Product added to cart successfully" if main_added else "Selected related products added to cart successfully",
+        "message": "Combo offer added to cart successfully" if combo_added else "Product added to cart successfully" if main_added else "Selected related products added to cart successfully",
         "related_products_added": added_related,
         "related_products": (
             RelatedProductSerializer(get_related_products(source_product), many=True, context={"request": request}).data
@@ -1657,6 +1722,11 @@ def add_to_cart(request):
             else []
         ),
     }
+    if combo_added:
+        response["combo_offer"] = {
+            "title": combo_offer_title,
+            "product": combo_partner_product_id,
+        }
     if unavailable_related:
         response["message"] = "Some selected related products are no longer available."
         response["unavailable_related_products"] = unavailable_related
@@ -1725,6 +1795,7 @@ def get_cart(request):
             "total_price": item_pricing["total_price"],
             "combo_discount": item_pricing["combo_discount"],
             "combo_offer_titles": item_pricing["combo_offer_titles"],
+            "combo_offer_details": item_pricing["combo_offer_details"],
             "has_offer": bool(row.get("has_offer") or item_pricing["combo_discount"]),
         })
 

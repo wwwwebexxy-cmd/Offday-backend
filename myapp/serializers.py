@@ -1630,7 +1630,11 @@ class ProductSerializer(serializers.ModelSerializer):
                 start_date__lte=today,
                 end_date__gte=today,
             )
-            .prefetch_related("products__variants__images")
+            .prefetch_related(
+                "products__variants__images",
+                "products__variants__color",
+                "products__variants__sizes__unit__unit_type",
+            )
             .distinct()
             .order_by("-created_at", "-pk")
         )
@@ -1666,6 +1670,12 @@ class ProductSerializer(serializers.ModelSerializer):
                     "id": other_product.pk,
                     "name": other_product.name,
                     "image": image_url,
+                    "shipping_fee": other_product.shipping_fee,
+                    "variants": ProductVariantSerializer(
+                        other_product.variants.all(),
+                        many=True,
+                        context=self.context,
+                    ).data,
                 },
             })
         return results

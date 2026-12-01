@@ -346,6 +346,7 @@ def apply_combo_offers(cart_items, unit_prices):
     }
     line_savings = {item.pk: Decimal("0.00") for item in cart_items}
     line_offer_titles = {item.pk: [] for item in cart_items}
+    line_offer_details = {item.pk: [] for item in cart_items}
     quantities_left = {item.pk: item.quantity for item in cart_items}
     rows_by_product = {}
     total_quantity_by_product = {}
@@ -445,9 +446,20 @@ def apply_combo_offers(cart_items, unit_prices):
             quantities_left[left_item.pk] -= matched_quantity
             quantities_left[right_item.pk] -= matched_quantity
             offer_savings += left_saving + right_saving
+            pair_total = (pair_price - saving_per_pair).quantize(Decimal("0.01"))
+            offer_detail = {
+                "id": offer.pk,
+                "title": offer.title,
+                "discount_type": offer.discount_type,
+                "combo_price": offer.combo_price,
+                "discount_percentage": offer.discount_percentage,
+                "pair_total": pair_total,
+                "quantity": matched_quantity,
+            }
             for item in (left_item, right_item):
                 if offer.title not in line_offer_titles[item.pk]:
                     line_offer_titles[item.pk].append(offer.title)
+                line_offer_details[item.pk].append(offer_detail)
 
         if offer_savings:
             applied_offers.append({"id": offer.pk, "title": offer.title, "saved": offer_savings})
@@ -461,6 +473,7 @@ def apply_combo_offers(cart_items, unit_prices):
             "discounted_price": effective_price,
             "combo_discount": line_savings[item.pk].quantize(Decimal("0.01")),
             "combo_offer_titles": line_offer_titles[item.pk],
+            "combo_offer_details": line_offer_details[item.pk],
         }
 
     return {
