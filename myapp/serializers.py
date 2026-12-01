@@ -142,7 +142,8 @@ class CategorySerializer(serializers.ModelSerializer):
             "id",
             "name",
             "image",
-            "is_active"
+            "is_active",
+            "show_in_navbar",
         ]
 
 class SubCategorySerializer(serializers.ModelSerializer):
@@ -1309,6 +1310,7 @@ class HomeCategorySerializer(serializers.ModelSerializer):
             "id",
             "name",
             "image",
+            "show_in_navbar",
             "subcategories",
         ]
         

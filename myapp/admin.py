@@ -52,6 +52,7 @@ class CategoryAdmin(admin.ModelAdmin):
     list_display = (
         "name",
         "is_active",
+        "show_in_navbar",
         "created_at"
     )
 
