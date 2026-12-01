@@ -17,7 +17,10 @@ def get_offer_for_product(product, variant=None):
 
     product_id = getattr(product, "pk", product)
     today = timezone.now().date()
-    product_offers = Offer.objects.filter(products__pk=product_id)
+    product_offers = Offer.objects.filter(
+        offer_type=Offer.STANDARD,
+        products__pk=product_id,
+    )
 
     if variant is not None:
         variant_id = getattr(variant, "pk", variant)
@@ -237,6 +240,228 @@ def calculate_order_total(subtotal, shipping_fee=0):
         ),
     }
     
+
+def calculate_minimum_spend_discount(subtotal, offer):
+    """Calculate one cart-wide minimum-spend discount, capped at the subtotal."""
+    subtotal = max(Decimal(str(subtotal or 0)), Decimal("0.00"))
+    if not offer:
+        return Decimal("0.00")
+
+    if offer.discount_type == offer.DISCOUNT_FIXED:
+        requested = Decimal(str(offer.fixed_amount or 0))
+    else:
+        requested = (
+            subtotal * Decimal(str(offer.discount_percentage or 0))
+            / Decimal("100")
+        )
+
+    return min(max(requested, Decimal("0.00")), subtotal).quantize(Decimal("0.01"))
+
+
+def get_minimum_spend_offer_summary(subtotal):
+    """Return the best active cart threshold offer and its current progress.
+
+    The minimum is measured on the merchandise subtotal after item/cart
+    promotions and before shipping. Only one minimum-spend offer is applied:
+    the offer with the greatest saving once eligible, otherwise the nearest
+    upcoming threshold.
+    """
+    from .models import Offer
+
+    subtotal = max(Decimal(str(subtotal or 0)), Decimal("0.00")).quantize(Decimal("0.01"))
+    today = timezone.now().date()
+    offers = list(
+        Offer.objects.filter(
+            offer_type=Offer.MINIMUM_SPEND,
+            is_active=True,
+            start_date__lte=today,
+            end_date__gte=today,
+        ).order_by("minimum_spend", "-created_at", "-pk")
+    )
+    if not offers:
+        return None
+
+    qualified = [
+        offer for offer in offers
+        if subtotal >= Decimal(str(offer.minimum_spend or 0))
+    ]
+    if qualified:
+        offer = max(
+            qualified,
+            key=lambda item: (
+                calculate_minimum_spend_discount(subtotal, item),
+                Decimal(str(item.minimum_spend or 0)),
+                item.pk,
+            ),
+        )
+    else:
+        offer = min(
+            offers,
+            key=lambda item: (
+                Decimal(str(item.minimum_spend or 0)),
+                -calculate_minimum_spend_discount(subtotal, item),
+                -item.pk,
+            ),
+        )
+
+    minimum_spend = Decimal(str(offer.minimum_spend or 0)).quantize(Decimal("0.01"))
+    is_qualified = offer in qualified
+    discount_value = (
+        offer.fixed_amount
+        if offer.discount_type == Offer.DISCOUNT_FIXED
+        else offer.discount_percentage
+    )
+    return {
+        "id": offer.pk,
+        "title": offer.title,
+        "minimum_spend": minimum_spend,
+        "discount_type": offer.discount_type,
+        "discount_value": discount_value,
+        "qualified": is_qualified,
+        "remaining_amount": max(minimum_spend - subtotal, Decimal("0.00")).quantize(Decimal("0.01")),
+        "discount_amount": (
+            calculate_minimum_spend_discount(subtotal, offer)
+            if is_qualified
+            else Decimal("0.00")
+        ),
+    }
+
+
+def apply_combo_offers(cart_items, unit_prices):
+    """Apply active two-product combo prices to matching cart quantities.
+
+    ``unit_prices`` contains each line's price after standard offers and any
+    eligible cart promotion. A combo replaces that pair's current combined
+    price only when it is cheaper, so it cannot increase a customer's total.
+    """
+    from .models import Offer
+
+    cart_items = list(cart_items)
+    product_ids = {item.variant.product_id for item in cart_items}
+    line_totals = {
+        item.pk: (
+            Decimal(str(unit_prices.get(item.pk, 0))) * item.quantity
+        ).quantize(Decimal("0.01"))
+        for item in cart_items
+    }
+    line_savings = {item.pk: Decimal("0.00") for item in cart_items}
+    line_offer_titles = {item.pk: [] for item in cart_items}
+    quantities_left = {item.pk: item.quantity for item in cart_items}
+    rows_by_product = {}
+    total_quantity_by_product = {}
+    for item in cart_items:
+        rows_by_product.setdefault(item.variant.product_id, []).append(item)
+        total_quantity_by_product[item.variant.product_id] = (
+            total_quantity_by_product.get(item.variant.product_id, 0) + item.quantity
+        )
+    for product_rows in rows_by_product.values():
+        product_rows.sort(
+            key=lambda item: (-Decimal(str(unit_prices.get(item.pk, 0))), item.pk)
+        )
+
+    today = timezone.now().date()
+    offers = list(
+        Offer.objects.filter(
+            offer_type=Offer.COMBO,
+            products__pk__in=product_ids,
+            is_active=True,
+            start_date__lte=today,
+            end_date__gte=today,
+        )
+        .prefetch_related("products")
+        .distinct()
+    )
+    candidates = []
+    for offer in offers:
+        pair_products = list(offer.products.all())
+        pair_ids = sorted(product.pk for product in pair_products)
+        if (
+            len(pair_ids) != 2
+            or any(not product.is_active for product in pair_products)
+            or not all(product_id in rows_by_product for product_id in pair_ids)
+        ):
+            continue
+        left_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[0]])
+        right_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[1]])
+        possible_savings = max(
+            left_price + right_price - Decimal(str(offer.combo_price or 0)),
+            Decimal("0.00"),
+        ) * min(total_quantity_by_product[pair_ids[0]], total_quantity_by_product[pair_ids[1]])
+        candidates.append((offer, pair_ids, possible_savings))
+
+    # Prefer the combo that saves the most for this cart. If multiple active
+    # offers target the same pair, use the one with the lowest configured price.
+    candidates.sort(key=lambda row: (-row[2], Decimal(str(row[0].combo_price or 0)), -row[0].pk))
+    used_pairs = set()
+    applied_offers = []
+    for offer, pair_ids, _possible_savings in candidates:
+        pair_key = tuple(pair_ids)
+        if pair_key in used_pairs:
+            continue
+        used_pairs.add(pair_key)
+        left_rows = rows_by_product[pair_ids[0]]
+        right_rows = rows_by_product[pair_ids[1]]
+        left_index = right_index = 0
+        offer_savings = Decimal("0.00")
+
+        while left_index < len(left_rows) and right_index < len(right_rows):
+            left_item = left_rows[left_index]
+            right_item = right_rows[right_index]
+            left_remaining = quantities_left[left_item.pk]
+            right_remaining = quantities_left[right_item.pk]
+            if not left_remaining:
+                left_index += 1
+                continue
+            if not right_remaining:
+                right_index += 1
+                continue
+
+            left_price = Decimal(str(unit_prices.get(left_item.pk, 0))).quantize(Decimal("0.01"))
+            right_price = Decimal(str(unit_prices.get(right_item.pk, 0))).quantize(Decimal("0.01"))
+            pair_price = left_price + right_price
+            combo_price = Decimal(str(offer.combo_price or 0)).quantize(Decimal("0.01"))
+            if pair_price <= combo_price:
+                break
+
+            matched_quantity = min(left_remaining, right_remaining)
+            saving_per_pair = pair_price - combo_price
+            left_saving_per_unit = (saving_per_pair * left_price / pair_price).quantize(Decimal("0.01"))
+            right_saving_per_unit = saving_per_pair - left_saving_per_unit
+            left_saving = left_saving_per_unit * matched_quantity
+            right_saving = right_saving_per_unit * matched_quantity
+            line_savings[left_item.pk] += left_saving
+            line_savings[right_item.pk] += right_saving
+            line_totals[left_item.pk] -= left_saving
+            line_totals[right_item.pk] -= right_saving
+            quantities_left[left_item.pk] -= matched_quantity
+            quantities_left[right_item.pk] -= matched_quantity
+            offer_savings += left_saving + right_saving
+            for item in (left_item, right_item):
+                if offer.title not in line_offer_titles[item.pk]:
+                    line_offer_titles[item.pk].append(offer.title)
+
+        if offer_savings:
+            applied_offers.append({"id": offer.pk, "title": offer.title, "saved": offer_savings})
+
+    items = {}
+    for item in cart_items:
+        quantity = max(item.quantity, 1)
+        effective_price = (line_totals[item.pk] / quantity).quantize(Decimal("0.01"))
+        items[item.pk] = {
+            "total_price": line_totals[item.pk].quantize(Decimal("0.01")),
+            "discounted_price": effective_price,
+            "combo_discount": line_savings[item.pk].quantize(Decimal("0.01")),
+            "combo_offer_titles": line_offer_titles[item.pk],
+        }
+
+    return {
+        "items": items,
+        "subtotal": sum(line_totals.values(), Decimal("0.00")).quantize(Decimal("0.01")),
+        "combo_discount": sum(line_savings.values(), Decimal("0.00")).quantize(Decimal("0.01")),
+        "offers": applied_offers,
+    }
+
+
 def get_product_prices(product):
 
     entries = []

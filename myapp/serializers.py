@@ -813,6 +813,9 @@ class OfferSerializer(serializers.ModelSerializer):
         model = Offer
         fields = (
             "id",
+            "offer_type",
+            "combo_price",
+            "minimum_spend",
             "title",
             "description",
             "image",
@@ -872,6 +875,10 @@ class OfferSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = self.instance
+        offer_type = attrs.get(
+            "offer_type",
+            getattr(instance, "offer_type", Offer.STANDARD),
+        )
         products = attrs.get(
             "products",
             list(instance.products.all()) if instance else [],
@@ -880,11 +887,29 @@ class OfferSerializer(serializers.ModelSerializer):
             "variants",
             list(instance.variants.all()) if instance else [],
         )
-        if not products:
+        if offer_type == Offer.COMBO and (
+            len(products) != 2 or len({product.pk for product in products}) != 2
+        ):
+            raise serializers.ValidationError(
+                {"products": "Select exactly two products for a combo offer."}
+            )
+        if offer_type == Offer.STANDARD and not products:
             raise serializers.ValidationError(
                 {"products": "Select at least one product for this offer."}
             )
+        if offer_type == Offer.MINIMUM_SPEND and products:
+            raise serializers.ValidationError(
+                {"products": "Minimum spend offers apply to the whole cart, not selected products."}
+            )
+        if offer_type not in {Offer.STANDARD, Offer.COMBO, Offer.MINIMUM_SPEND}:
+            raise serializers.ValidationError(
+                {"offer_type": "Select a standard, combo, or minimum spend offer."}
+            )
         product_ids = {product.id for product in products}
+        if offer_type == Offer.COMBO and any(not product.is_active for product in products):
+            raise serializers.ValidationError(
+                {"products": "Combo offers can only include active products."}
+            )
         invalid_variants = [
             variant.id
             for variant in variants
@@ -894,6 +919,42 @@ class OfferSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"variants": "Selected variants must belong to the selected product."}
             )
+        if offer_type == Offer.COMBO and variants:
+            raise serializers.ValidationError(
+                {"variants": "Combo offers apply to all variants of both products."}
+            )
+        if offer_type == Offer.MINIMUM_SPEND and variants:
+            raise serializers.ValidationError(
+                {"variants": "Minimum spend offers apply to the whole cart, not selected variants."}
+            )
+        if offer_type == Offer.COMBO:
+            combo_price = attrs.get(
+                "combo_price",
+                getattr(instance, "combo_price", None),
+            )
+            if combo_price is None or combo_price <= 0:
+                raise serializers.ValidationError(
+                    {"combo_price": "Enter a combo price greater than 0."}
+                )
+            attrs["combo_price"] = combo_price
+            attrs["discount_type"] = Offer.DISCOUNT_FIXED
+            attrs["discount_percentage"] = None
+            attrs["fixed_amount"] = None
+            attrs["minimum_spend"] = None
+        elif offer_type == Offer.MINIMUM_SPEND:
+            minimum_spend = attrs.get(
+                "minimum_spend",
+                getattr(instance, "minimum_spend", None),
+            )
+            if minimum_spend is None or minimum_spend <= 0:
+                raise serializers.ValidationError(
+                    {"minimum_spend": "Enter a minimum spend greater than 0."}
+                )
+            attrs["minimum_spend"] = minimum_spend
+            attrs["combo_price"] = None
+        else:
+            attrs["combo_price"] = None
+            attrs["minimum_spend"] = None
         discount_type = attrs.get(
             "discount_type",
             getattr(instance, "discount_type", Offer.DISCOUNT_PERCENTAGE),
@@ -907,7 +968,9 @@ class OfferSerializer(serializers.ModelSerializer):
             getattr(instance, "fixed_amount", None),
         )
 
-        if discount_type == Offer.DISCOUNT_PERCENTAGE:
+        if offer_type == Offer.COMBO:
+            pass
+        elif discount_type == Offer.DISCOUNT_PERCENTAGE:
             if percentage is None or percentage <= 0 or percentage > 100:
                 raise serializers.ValidationError(
                     {"discount_percentage": "Percentage must be greater than 0 and at most 100."}
@@ -987,6 +1050,8 @@ class OrderItemSerializer(
             "unit_type",
 
             "quantity",
+
+            "returned_quantity",
 
             "original_price",
 
@@ -1439,6 +1504,8 @@ class ProductSerializer(serializers.ModelSerializer):
 
     offer = serializers.SerializerMethodField()
 
+    combo_offers = serializers.SerializerMethodField()
+
     variants = ProductVariantSerializer(
         many=True,
         read_only=True
@@ -1478,6 +1545,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "subcategory",
             "brand",
             "offer",
+            "combo_offers",
             "variants",
             "starting_price",
             "discounted_price",
@@ -1513,6 +1581,57 @@ class ProductSerializer(serializers.ModelSerializer):
     def get_offer(self, obj):
         offer = get_offer_for_product(obj)
         return OfferSerializer(offer, context=self.context).data if offer else None
+
+    def get_combo_offers(self, obj):
+        if not self.context.get("include_combo_offers", False):
+            return []
+
+        today = timezone.now().date()
+        offers = (
+            Offer.objects.filter(
+                offer_type=Offer.COMBO,
+                products__pk=obj.pk,
+                is_active=True,
+                start_date__lte=today,
+                end_date__gte=today,
+            )
+            .prefetch_related("products__variants__images")
+            .distinct()
+            .order_by("-created_at", "-pk")
+        )
+        request = self.context.get("request")
+        results = []
+        for offer in offers:
+            other_product = next(
+                (product for product in offer.products.all() if product.pk != obj.pk),
+                None,
+            )
+            if not other_product or not other_product.is_active:
+                continue
+
+            images = [
+                image
+                for variant in other_product.variants.all()
+                for image in variant.images.all()
+            ]
+            image = next((item for item in images if item.is_primary), None)
+            image = image or (images[0] if images else None)
+            image_url = image.image.url if image else None
+            if image_url and request:
+                image_url = request.build_absolute_uri(image_url)
+
+            results.append({
+                "id": offer.pk,
+                "title": offer.title,
+                "description": offer.description,
+                "combo_price": offer.combo_price,
+                "other_product": {
+                    "id": other_product.pk,
+                    "name": other_product.name,
+                    "image": image_url,
+                },
+            })
+        return results
 
     def get_discounted_price(
         self,

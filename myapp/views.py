@@ -72,7 +72,9 @@ from .utils import (
     SearchRateThrottle,
     calculate_cart_shipping,
     calculate_order_total,
+    apply_combo_offers,
     get_offer_for_product,
+    get_minimum_spend_offer_summary,
 )
 from .auth_cookies import auth_cookie_names, clear_auth_cookies, normalize_auth_scope, set_auth_cookies
 from .authentication import enforce_csrf
@@ -676,7 +678,11 @@ def product_details( request,pk): #PRODUCT DETAIL PAGE IL SIZE UM COLOR SELET CH
 
     serializer = ProductSerializer(
         product,
-        context={"request": request, "include_related_products": True},
+        context={
+            "request": request,
+            "include_related_products": True,
+            "include_combo_offers": True,
+        },
     )
 
     return Response(
@@ -855,16 +861,19 @@ def _top_deal_products():
         _homepage_product_queryset()
         .filter(
             Q(
+                offer__offer_type=Offer.STANDARD,
                 offer__is_active=True,
                 offer__start_date__lte=today,
                 offer__end_date__gte=today,
             )
             | Q(
+                offers__offer_type=Offer.STANDARD,
                 offers__is_active=True,
                 offers__start_date__lte=today,
                 offers__end_date__gte=today,
             )
             | Q(
+                variants__offers__offer_type=Offer.STANDARD,
                 variants__offers__is_active=True,
                 variants__offers__start_date__lte=today,
                 variants__offers__end_date__gte=today,
@@ -1679,13 +1688,8 @@ def get_cart(request):
         if item.coupon_id or item.welcome_bonus_assignment_id
     }
 
-    serializer = CartSerializer(
-        cart_items,
-        many=True
-    )
-
-    subtotal = Decimal("0.00")
-
+    serializer = CartSerializer(cart_items, many=True)
+    unit_prices = {}
     total_items = 0
 
     for item in cart_items:
@@ -1703,25 +1707,49 @@ def get_cart(request):
                 promotion,
             )
 
-        subtotal += (
-            discounted_price *
-            item.quantity
-        )
+        unit_prices[item.pk] = discounted_price
 
         total_items += item.quantity
 
+    combo_pricing = apply_combo_offers(cart_items, unit_prices)
+    serialized_items = [dict(row) for row in serializer.data]
+    for item, row in zip(cart_items, serialized_items):
+        item_pricing = combo_pricing["items"][item.pk]
+        original_price = Decimal(str(row.get("original_price") or 0))
+        row.update({
+            "discounted_price": item_pricing["discounted_price"],
+            "discount_amount": max(
+                original_price - item_pricing["discounted_price"],
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01")),
+            "total_price": item_pricing["total_price"],
+            "combo_discount": item_pricing["combo_discount"],
+            "combo_offer_titles": item_pricing["combo_offer_titles"],
+            "has_offer": bool(row.get("has_offer") or item_pricing["combo_discount"]),
+        })
+
+    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"])
+    minimum_spend_discount = (
+        minimum_spend_offer["discount_amount"]
+        if minimum_spend_offer
+        else Decimal("0.00")
+    )
     totals = calculate_order_total(
-        subtotal,
+        combo_pricing["subtotal"] - minimum_spend_discount,
         calculate_cart_shipping(cart_items),
     )
 
     return Response(
         {
-            "items": serializer.data,
-            "subtotal": totals["subtotal"],
+            "items": serialized_items,
+            "subtotal": combo_pricing["subtotal"],
             "shipping": totals["shipping"],
             "total": totals["total"],
             "total_items": total_items,
+            "combo_discount": combo_pricing["combo_discount"],
+            "combo_offers_applied": combo_pricing["offers"],
+            "minimum_spend_discount": minimum_spend_discount,
+            "minimum_spend_offer": minimum_spend_offer,
         },
         status=status.HTTP_200_OK
     )
@@ -1732,8 +1760,6 @@ def update_cart_quantity(request, id):
     if error:
         return error
     cart = Cart.objects.select_related("variant_unit", "variant__product__offer").get(pk=cart.pk)
-
-    current_source, current_promotion = _refresh_cart_promotion(cart)
 
     try:
 
@@ -1779,28 +1805,7 @@ def update_cart_quantity(request, id):
 
     cart.save()
 
-    original_price = (
-        cart.variant.price
-        if cart.variant.price_type == "single"
-        else (cart.variant_unit.price if cart.variant_unit else 0)
-    )
-    discounted_price = calculate_offer_price(
-        original_price or 0,
-        get_offer_for_product(cart.variant.product, cart.variant)
-    )
-    if current_promotion:
-        discounted_price = _apply_cart_promotion_price(
-            discounted_price,
-            current_source,
-            current_promotion,
-        )
-
-    line_total = (
-        discounted_price *
-        cart.quantity
-    )
-
-    cart_items = (
+    cart_items = list(
         Cart.objects
         .filter(user=request.user)
         .select_related(
@@ -1808,15 +1813,10 @@ def update_cart_quantity(request, id):
             "variant_unit"
         )
     )
-
-    subtotal = Decimal("0.00")
-
+    unit_prices = {}
     total_items = 0
-
     for item in cart_items:
-
         item_source, item_promotion = _refresh_cart_promotion(item)
-
         item_price = (
             item.variant.price
             if item.variant.price_type == "single"
@@ -1832,12 +1832,22 @@ def update_cart_quantity(request, id):
                 item_source,
                 item_promotion,
             )
-        subtotal += item_discounted_price * item.quantity
-
+        unit_prices[item.pk] = item_discounted_price
         total_items += item.quantity
 
+    combo_pricing = apply_combo_offers(cart_items, unit_prices)
+    line_total = combo_pricing["items"].get(cart.pk, {}).get(
+        "total_price",
+        Decimal("0.00"),
+    )
+    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"])
+    minimum_spend_discount = (
+        minimum_spend_offer["discount_amount"]
+        if minimum_spend_offer
+        else Decimal("0.00")
+    )
     totals = calculate_order_total(
-        subtotal,
+        combo_pricing["subtotal"] - minimum_spend_discount,
         calculate_cart_shipping(cart_items),
     )
 
@@ -1853,12 +1863,20 @@ def update_cart_quantity(request, id):
             line_total,
 
             "subtotal":
-            totals["subtotal"],
+            combo_pricing["subtotal"],
 
             "shipping":
             totals["shipping"],
 
             "coupon_status": getattr(cart, "coupon_status", None),
+
+            "combo_discount": combo_pricing["combo_discount"],
+
+            "combo_offers_applied": combo_pricing["offers"],
+
+            "minimum_spend_discount": minimum_spend_discount,
+
+            "minimum_spend_offer": minimum_spend_offer,
 
             "total":
             totals["total"],
@@ -1931,10 +1949,9 @@ def place_order(request):
         )
 
     original_subtotal = Decimal("0.00")
-
-    discount_total = Decimal("0.00")
-
-    discounted_subtotal = Decimal("0.00")
+    base_unit_prices = {}
+    original_unit_prices = {}
+    promotions_by_item = {}
 
     # A claimed code can be attached to more than one eligible category line,
     # but it can only be redeemed by one successful order. Lock it before any
@@ -2003,23 +2020,24 @@ def place_order(request):
                     welcome_bonus_amounts.get(current_promotion.id, Decimal("0.00"))
                     + (before_promotion - discounted_price) * item.quantity
                 )
+        base_unit_prices[item.pk] = discounted_price
+        original_unit_prices[item.pk] = Decimal(str(original_price or 0)).quantize(Decimal("0.01"))
+        promotions_by_item[item.pk] = (promotion_source, current_promotion)
+        original_subtotal += original_unit_prices[item.pk] * item.quantity
 
-        discount_amount = original_price - discounted_price
-
-        original_subtotal += (
-            original_price *
-            item.quantity
-        )
-
-        discount_total += (
-            discount_amount *
-            item.quantity
-        )
-
-        discounted_subtotal += (
-            discounted_price *
-            item.quantity
-        )
+    combo_pricing = apply_combo_offers(cart_items, base_unit_prices)
+    pre_threshold_subtotal = combo_pricing["subtotal"]
+    minimum_spend_offer = get_minimum_spend_offer_summary(pre_threshold_subtotal)
+    minimum_spend_discount = (
+        minimum_spend_offer["discount_amount"]
+        if minimum_spend_offer
+        else Decimal("0.00")
+    )
+    discounted_subtotal = pre_threshold_subtotal - minimum_spend_discount
+    discount_total = max(
+        original_subtotal - pre_threshold_subtotal,
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01")) + minimum_spend_discount
 
     totals = calculate_order_total(
         discounted_subtotal,
@@ -2048,20 +2066,10 @@ def place_order(request):
     )
     
     for item in cart_items:
-
-        original_price = (item.variant.price or 0) if item.variant.price_type == "single" else ((item.variant_unit.price or 0) if item.variant_unit else 0)
-
-        discounted_price = calculate_offer_price(
-            original_price,
-            get_offer_for_product(item.variant.product, item.variant)
-        )
-        promotion_source, current_promotion = _refresh_cart_promotion(item)
-        if current_promotion:
-            discounted_price = _apply_cart_promotion_price(
-                discounted_price,
-                promotion_source,
-                current_promotion,
-            )
+        original_price = original_unit_prices[item.pk]
+        line_pricing = combo_pricing["items"][item.pk]
+        discounted_price = line_pricing["discounted_price"]
+        promotion_source, current_promotion = promotions_by_item[item.pk]
 
         if promotion_source == "COUPON" and current_promotion:
             CouponUsage.objects.get_or_create(
@@ -2071,7 +2079,10 @@ def place_order(request):
             )
             SavedCoupon.objects.filter(user=request.user, coupon=current_promotion, product=item.variant.product).delete()
 
-        discount_amount = original_price - discounted_price
+        discount_amount = max(
+            original_price - discounted_price,
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
 
         OrderItem.objects.create(
 
@@ -2091,10 +2102,7 @@ def place_order(request):
 
             price=discounted_price,
 
-            total_price=(
-                discounted_price *
-                item.quantity
-            ),
+            total_price=line_pricing["total_price"],
             variant_unit=item.variant_unit
 
         )
@@ -2138,6 +2146,12 @@ def place_order(request):
 
             "grand_total":
             order.total_amount,
+
+            "minimum_spend_discount":
+            minimum_spend_discount,
+
+            "minimum_spend_offer":
+            minimum_spend_offer,
 
             "payment_status":
             order.payment_status,
@@ -2188,6 +2202,8 @@ def get_offers(request):
 
     offers = Offer.objects.filter(
 
+        offer_type=Offer.STANDARD,
+
         is_active=True,
 
         start_date__lte=today,
@@ -2204,6 +2220,18 @@ def get_offers(request):
     return Response(
         serializer.data
     )
+
+
+@api_view(["GET"])
+def get_minimum_spend_offers(request):
+    today = timezone.now().date()
+    offers = Offer.objects.filter(
+        offer_type=Offer.MINIMUM_SPEND,
+        is_active=True,
+        start_date__lte=today,
+        end_date__gte=today,
+    ).order_by("minimum_spend", "-created_at", "-pk")
+    return Response(OfferSerializer(offers, many=True).data)
     
 @api_view(["GET"])
 def offer_products(request):
@@ -2211,6 +2239,8 @@ def offer_products(request):
     today = timezone.now().date()
 
     active_offers = Offer.objects.filter(
+
+        offer_type=Offer.STANDARD,
 
         is_active=True,
 
@@ -2294,6 +2324,8 @@ def offer_status(request):
     today = timezone.now().date()
 
     has_offer = Offer.objects.filter(
+
+        offer_type=Offer.STANDARD,
 
         is_active=True,
 

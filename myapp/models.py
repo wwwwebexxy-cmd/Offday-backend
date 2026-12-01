@@ -123,6 +123,15 @@ class Brand(models.Model):
 
 class Offer(models.Model):
 
+    STANDARD = "STANDARD"
+    COMBO = "COMBO"
+    MINIMUM_SPEND = "MINIMUM_SPEND"
+    OFFER_TYPE_CHOICES = (
+        (STANDARD, "Standard offer"),
+        (COMBO, "Combo offer"),
+        (MINIMUM_SPEND, "Minimum spend offer"),
+    )
+
     DISCOUNT_PERCENTAGE = "PERCENTAGE"
     DISCOUNT_FIXED = "FIXED"
     DISCOUNT_TYPE_CHOICES = (
@@ -130,9 +139,26 @@ class Offer(models.Model):
         (DISCOUNT_FIXED, "Fixed Amount"),
     )
 
+    offer_type = models.CharField(
+        max_length=20,
+        choices=OFFER_TYPE_CHOICES,
+        default=STANDARD,
+    )
+    combo_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    minimum_spend = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
     title = models.CharField(max_length=200 )
     description = models.TextField()
-    image = models.ImageField( upload_to="offers/")
+    image = models.ImageField(upload_to="offers/", blank=True)
     discount_type = models.CharField(
         max_length=20,
         choices=DISCOUNT_TYPE_CHOICES,
@@ -173,15 +199,46 @@ class Offer(models.Model):
             models.CheckConstraint(
                 condition=(
                     models.Q(
+                        offer_type="STANDARD",
                         discount_type="PERCENTAGE",
                         discount_percentage__gt=0,
                         discount_percentage__lte=100,
                         fixed_amount__isnull=True,
+                        combo_price__isnull=True,
+                        minimum_spend__isnull=True,
                     )
                     | models.Q(
+                        offer_type="STANDARD",
                         discount_type="FIXED",
                         discount_percentage__isnull=True,
                         fixed_amount__gt=0,
+                        combo_price__isnull=True,
+                        minimum_spend__isnull=True,
+                    )
+                    | models.Q(
+                        offer_type="COMBO",
+                        discount_type="FIXED",
+                        discount_percentage__isnull=True,
+                        fixed_amount__isnull=True,
+                        combo_price__gt=0,
+                        minimum_spend__isnull=True,
+                    )
+                    | models.Q(
+                        offer_type="MINIMUM_SPEND",
+                        discount_type="PERCENTAGE",
+                        discount_percentage__gt=0,
+                        discount_percentage__lte=100,
+                        fixed_amount__isnull=True,
+                        combo_price__isnull=True,
+                        minimum_spend__gt=0,
+                    )
+                    | models.Q(
+                        offer_type="MINIMUM_SPEND",
+                        discount_type="FIXED",
+                        discount_percentage__isnull=True,
+                        fixed_amount__gt=0,
+                        combo_price__isnull=True,
+                        minimum_spend__gt=0,
                     )
                 ),
                 name="myapp_offer_valid_discount",
@@ -193,18 +250,40 @@ class Offer(models.Model):
         errors = {}
         if self.start_date and self.end_date and self.start_date > self.end_date:
             errors["end_date"] = "Expiry date must be on or after the start date."
-        if self.discount_type == self.DISCOUNT_PERCENTAGE:
-            if self.discount_percentage is None or not (0 < self.discount_percentage <= 100):
-                errors["discount_percentage"] = "Percentage must be greater than 0 and at most 100."
-            if self.fixed_amount is not None:
-                errors["fixed_amount"] = "Fixed amount must be empty for a percentage offer."
-        elif self.discount_type == self.DISCOUNT_FIXED:
-            if self.fixed_amount is None or self.fixed_amount <= 0:
-                errors["fixed_amount"] = "Fixed amount must be greater than 0."
+        if self.offer_type == self.COMBO:
+            if self.minimum_spend is not None:
+                errors["minimum_spend"] = "Minimum spend must be empty for a combo offer."
+            if self.combo_price is None or self.combo_price <= 0:
+                errors["combo_price"] = "Combo price must be greater than 0."
+            if self.discount_type != self.DISCOUNT_FIXED:
+                errors["discount_type"] = "Combo offers use a fixed combo price."
             if self.discount_percentage is not None:
-                errors["discount_percentage"] = "Percentage must be empty for a fixed-amount offer."
+                errors["discount_percentage"] = "Standard discount fields must be empty for a combo offer."
+            if self.fixed_amount is not None:
+                errors["fixed_amount"] = "Standard discount fields must be empty for a combo offer."
+        elif self.offer_type not in {self.STANDARD, self.MINIMUM_SPEND}:
+            errors["offer_type"] = "Select a standard, combo, or minimum spend offer."
         else:
-            errors["discount_type"] = "Select Percentage or Fixed Amount."
+            if self.combo_price is not None:
+                errors["combo_price"] = "Combo price must be empty for non-combo offers."
+            if self.offer_type == self.STANDARD and self.minimum_spend is not None:
+                errors["minimum_spend"] = "Minimum spend must be empty for a standard offer."
+            if self.offer_type == self.MINIMUM_SPEND and (
+                self.minimum_spend is None or self.minimum_spend <= 0
+            ):
+                errors["minimum_spend"] = "Minimum spend must be greater than 0."
+            if self.discount_type == self.DISCOUNT_PERCENTAGE:
+                if self.discount_percentage is None or not (0 < self.discount_percentage <= 100):
+                    errors["discount_percentage"] = "Percentage must be greater than 0 and at most 100."
+                if self.fixed_amount is not None:
+                    errors["fixed_amount"] = "Fixed amount must be empty for a percentage offer."
+            elif self.discount_type == self.DISCOUNT_FIXED:
+                if self.fixed_amount is None or self.fixed_amount <= 0:
+                    errors["fixed_amount"] = "Fixed amount must be greater than 0."
+                if self.discount_percentage is not None:
+                    errors["discount_percentage"] = "Percentage must be empty for a fixed-amount offer."
+            else:
+                errors["discount_type"] = "Select Percentage or Fixed Amount."
         if errors:
             raise ValidationError(errors)
 
@@ -873,6 +952,8 @@ class Order(models.Model):
         ("Processing", "Processing"),
         ("Shipped", "Shipped"),
         ("Delivered", "Delivered"),
+        ("Partially Returned", "Partially Returned"),
+        ("Returned", "Returned"),
         ("Cancelled", "Cancelled"),
     )
 
@@ -1009,6 +1090,8 @@ class OrderItem(models.Model):
     )
 
     quantity = models.PositiveIntegerField()
+
+    returned_quantity = models.PositiveIntegerField(default=0)
 
     original_price = models.DecimalField(
         max_digits=10,

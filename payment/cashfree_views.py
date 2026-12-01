@@ -33,6 +33,7 @@ from myapp.utils import (
     calculate_offer_price,
     calculate_order_total,
     get_eligible_coupon,
+    get_minimum_spend_offer_summary,
 )
 from myapp.welcome_bonus import (
     calculate_welcome_bonus_price,
@@ -177,6 +178,18 @@ def _snapshot_from_cart(user):
             }
         )
 
+    minimum_spend_offer = get_minimum_spend_offer_summary(discounted_subtotal)
+    minimum_spend_discount = (
+        minimum_spend_offer["discount_amount"]
+        if minimum_spend_offer
+        else Decimal("0.00")
+    )
+    discount_total += minimum_spend_discount
+    discounted_subtotal = max(
+        discounted_subtotal - minimum_spend_discount,
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+
     totals = calculate_order_total(
         discounted_subtotal,
         calculate_cart_shipping(cart_items),
@@ -186,6 +199,7 @@ def _snapshot_from_cart(user):
         "original_subtotal": str(_money(original_subtotal)),
         "discount_total": str(_money(discount_total)),
         "discounted_subtotal": str(_money(discounted_subtotal)),
+        "minimum_spend_discount": str(_money(minimum_spend_discount)),
         "shipping_charge": str(_money(totals["shipping"])),
         "total": str(_money(totals["total"])),
     }

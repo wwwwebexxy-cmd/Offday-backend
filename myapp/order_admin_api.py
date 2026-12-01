@@ -7,7 +7,7 @@ from rest_framework.views import APIView
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from .models import AdminAuditLog, Order
+from .models import AdminAuditLog, Order, OrderItem, ProductVariant, ProductVariantUnit
 from .permissions import IsSuperAdmin
 from .package_label import render_package_label
 from .invoice import render_tax_invoice
@@ -54,10 +54,17 @@ class OrderListQuerySerializer(serializers.Serializer):
         return attrs
 
 
+class OrderReturnQuantitySerializer(serializers.Serializer):
+    order_item_id = serializers.IntegerField(min_value=1)
+    returned_quantity = serializers.IntegerField(min_value=0)
+
+
 class OrderAdminUpdateSerializer(serializers.ModelSerializer):
+    returned_items = OrderReturnQuantitySerializer(many=True, required=False, write_only=True)
+
     class Meta:
         model = Order
-        fields = ("status", "payment_status", "address")
+        fields = ("status", "payment_status", "address", "returned_items")
 
     def validate_address(self, address):
         if address and not address.user_id == self.instance.user_id:
@@ -117,21 +124,97 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
     lookup_url_kwarg = "id"
     serializer_class = OrderSerializer
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         # Both PUT and PATCH are accepted for dashboard clients that send only
         # the fields they are changing (for example, status alone).
         partial = True
-        order = self.get_object()
-        input_serializer = OrderAdminUpdateSerializer(
-            order, data=request.data, partial=partial
-        )
+        order = Order.objects.select_for_update().get(pk=self.get_object().pk)
+        input_serializer = OrderAdminUpdateSerializer(order, data=request.data, partial=partial)
         input_serializer.is_valid(raise_exception=True)
+        returned_lines = input_serializer.validated_data.pop("returned_items", [])
+        order_items = list(
+            OrderItem.objects.select_for_update().filter(order_id=order.pk).order_by("id")
+        )
+        items_by_id = {item.pk: item for item in order_items}
+        return_audit_lines = []
+
+        if returned_lines:
+            item_ids = [line["order_item_id"] for line in returned_lines]
+            if len(item_ids) != len(set(item_ids)):
+                raise serializers.ValidationError({"returned_items": "Each order item can appear only once."})
+
+            missing_ids = set(item_ids) - set(items_by_id)
+            if missing_ids:
+                raise serializers.ValidationError({"returned_items": "A selected item does not belong to this order."})
+
+            for line in returned_lines:
+                item = items_by_id[line["order_item_id"]]
+                requested_total = line["returned_quantity"]
+                already_returned = item.returned_quantity or 0
+                if requested_total > item.quantity:
+                    raise serializers.ValidationError({"returned_items": f"Returned quantity for {item.product.name} cannot exceed the ordered quantity ({item.quantity})."})
+                if requested_total < already_returned:
+                    raise serializers.ValidationError({"returned_items": f"Returned quantity for {item.product.name} cannot be reduced below the {already_returned} already recorded."})
+
+                quantity_to_restock = requested_total - already_returned
+                if quantity_to_restock <= 0:
+                    continue
+                if order.status not in {"Delivered", "Partially Returned", "Returned"}:
+                    raise serializers.ValidationError({"returned_items": "Only delivered orders can be returned. Mark the order as Delivered first."})
+
+                if item.variant_unit_id:
+                    try:
+                        variant_unit = ProductVariantUnit.objects.select_for_update().select_related("variant").get(pk=item.variant_unit_id)
+                    except ProductVariantUnit.DoesNotExist:
+                        raise serializers.ValidationError({"returned_items": f"Could not identify the stock item for {item.product.name}."})
+                    if variant_unit.variant.product_id != item.product_id:
+                        raise serializers.ValidationError({"returned_items": f"Could not identify the stock item for {item.product.name}."})
+                    variant_unit.stock += quantity_to_restock
+                    variant_unit.save(update_fields=("stock",))
+                    variant_label = str(variant_unit)
+                else:
+                    variants = list(ProductVariant.objects.select_for_update().filter(
+                        product_id=item.product_id,
+                        color_id=item.color_id,
+                        price_type="single",
+                    ))
+                    if len(variants) != 1:
+                        raise serializers.ValidationError({"returned_items": f"Could not identify a unique stock item for {item.product.name}."})
+                    variant = variants[0]
+                    variant.stock += quantity_to_restock
+                    variant.save(update_fields=("stock",))
+                    variant_label = str(variant)
+
+                item.returned_quantity = requested_total
+                item.save(update_fields=("returned_quantity",))
+                return_audit_lines.append(f"{item.product.name} ({variant_label}) × {quantity_to_restock}")
+
+        total_quantity = sum(item.quantity for item in order_items)
+        total_returned = sum(item.returned_quantity or 0 for item in order_items)
+        requested_status = input_serializer.validated_data.get("status", order.status)
+        if total_returned:
+            input_serializer.validated_data["status"] = (
+                "Returned" if total_quantity and total_returned == total_quantity else "Partially Returned"
+            )
+        elif requested_status in {"Partially Returned", "Returned"}:
+            raise serializers.ValidationError({"status": "Select the returned order items and quantities before setting a return status."})
+
         previous_status = order.status
         previous_payment_status = order.payment_status
-        input_serializer.save()
+        order = input_serializer.save()
         if previous_payment_status != "Paid" and order.payment_status == "Paid":
             transaction.on_commit(
                 lambda order_id=order.id: send_paid_invoice_email(order_id)
+            )
+        if return_audit_lines:
+            AdminAuditLog.objects.create(
+                admin_user=request.user,
+                action="restock",
+                entity_type="order",
+                entity_id=str(order.pk),
+                description="Returned items restocked: " + "; ".join(return_audit_lines),
+                ip_address=request.META.get("REMOTE_ADDR"),
             )
         AdminAuditLog.objects.create(
             admin_user=request.user,

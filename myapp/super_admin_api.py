@@ -944,6 +944,8 @@ class AdminOrderViewSet(AdminModelViewSet):
     ordering = ("-created_at",)
 
     def perform_update(self, serializer):
+        if serializer.validated_data.get("status") in {"Partially Returned", "Returned"}:
+            raise serializers.ValidationError({"status": "Use the order editor to record returned items and restock inventory."})
         previous_payment_status = serializer.instance.payment_status
         order = serializer.save()
         if previous_payment_status != "Paid" and order.payment_status == "Paid":
@@ -978,7 +980,7 @@ class AdminOrderItemViewSet(AdminModelViewSet):
             class Meta:
                 model = OrderItem
                 fields = "__all__"
-                read_only_fields = ("id",)
+                read_only_fields = ("id", "returned_quantity")
 
         return OrderItemAdminSerializer
 
@@ -1134,6 +1136,7 @@ ADMIN_RESOURCES = (
 # Fields disabled in the dashboard while retaining their database data.
 SCHEMA_EXCLUDED_FIELDS = {
     "product-variants": {"regions"},
+    "order-items": {"returned_quantity"},
 }
 
 
