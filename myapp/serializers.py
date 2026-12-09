@@ -17,12 +17,14 @@ from .welcome_bonus import (
 class RegisterSerializer(serializers.ModelSerializer):
 
     confirm_password = serializers.CharField(write_only=True)
+    phone = serializers.CharField(write_only=True, trim_whitespace=True, max_length=30)
 
     class Meta:
         model = User
         fields = [
             "first_name",
             "email",
+            "phone",
             "password",
             "confirm_password"
         ]
@@ -56,9 +58,21 @@ class RegisterSerializer(serializers.ModelSerializer):
 
         return data
 
+    def validate_phone(self, value):
+        raw = value.strip()
+        if any(not (character.isdigit() or character in "+-(). ") for character in raw):
+            raise serializers.ValidationError("Enter a valid phone number with country code.")
+        if raw.count("+") > 1 or ("+" in raw and not raw.startswith("+")):
+            raise serializers.ValidationError("Enter a valid phone number with country code.")
+        digits = "".join(character for character in raw if character.isdigit())
+        if not 7 <= len(digits) <= 15:
+            raise serializers.ValidationError("Enter a valid phone number with country code.")
+        return ("+" if raw.startswith("+") else "") + digits
+
     def create(self, validated_data):
 
         validated_data.pop("confirm_password")
+        phone = validated_data.pop("phone")
 
         user = User(
             first_name=validated_data["first_name"],
@@ -69,7 +83,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         user.set_password(validated_data["password"])
         user.save()
 
-        UserProfile.objects.create(user=user)
+        UserProfile.objects.create(user=user, phone=phone)
 
         return user
     
@@ -794,6 +808,14 @@ class AddressSerializer(serializers.ModelSerializer):
         return super().update(instance, validated_data)
         
 class OfferSerializer(serializers.ModelSerializer):
+    target_category = serializers.PrimaryKeyRelatedField(
+        queryset=Category.objects.all(), required=False, allow_null=True,
+    )
+    target_subcategory = serializers.PrimaryKeyRelatedField(
+        queryset=SubCategory.objects.all(), required=False, allow_null=True,
+    )
+    target_category_name = serializers.CharField(source="target_category.name", read_only=True, allow_null=True)
+    target_subcategory_name = serializers.CharField(source="target_subcategory.name", read_only=True, allow_null=True)
     products = serializers.PrimaryKeyRelatedField(
         many=True,
         queryset=Product.objects.all(),
@@ -829,6 +851,10 @@ class OfferSerializer(serializers.ModelSerializer):
             "end_date",
             "is_active",
             "products",
+            "target_category",
+            "target_subcategory",
+            "target_category_name",
+            "target_subcategory_name",
             "variants",
             "created_at",
         )
@@ -853,6 +879,9 @@ class OfferSerializer(serializers.ModelSerializer):
                     except (TypeError, ValueError):
                         parsed = [value]
                     data[relation_name] = parsed if isinstance(parsed, list) else [parsed]
+        for relation_name in ("target_category", "target_subcategory"):
+            if data.get(relation_name) == "":
+                data[relation_name] = None
         for optional_amount in ("combo_price", "discount_percentage", "fixed_amount", "minimum_spend"):
             if data.get(optional_amount) == "":
                 data[optional_amount] = None
@@ -898,19 +927,51 @@ class OfferSerializer(serializers.ModelSerializer):
             "variants",
             list(instance.variants.all()) if instance else [],
         )
+        target_category = attrs.get(
+            "target_category",
+            getattr(instance, "target_category", None),
+        )
+        target_subcategory = attrs.get(
+            "target_subcategory",
+            getattr(instance, "target_subcategory", None),
+        )
         if offer_type == Offer.COMBO and (
             len(products) != 2 or len({product.pk for product in products}) != 2
         ):
             raise serializers.ValidationError(
                 {"products": "Select exactly two products for a combo offer."}
             )
-        if offer_type == Offer.STANDARD and not products:
+        if offer_type == Offer.COMBO and not attrs.get("image", getattr(instance, "image", None)):
             raise serializers.ValidationError(
-                {"products": "Select at least one product for this offer."}
+                {"image": "Upload an image for the combo offer banner."}
             )
-        if offer_type == Offer.MINIMUM_SPEND and products:
+        if offer_type == Offer.STANDARD and sum(bool(value) for value in (products, target_category, target_subcategory)) != 1:
+            raise serializers.ValidationError(
+                {"products": "Choose exactly one target: product, category, or subcategory."}
+            )
+        if offer_type == Offer.COMBO and (target_category or target_subcategory):
+            raise serializers.ValidationError(
+                {"target_category": "Combo offers target exactly two products, not a category."}
+            )
+        if offer_type == Offer.MINIMUM_SPEND and (products or target_category or target_subcategory):
             raise serializers.ValidationError(
                 {"products": "Minimum spend offers apply to the whole cart, not selected products."}
+            )
+        if target_category and target_subcategory:
+            raise serializers.ValidationError(
+                {"target_subcategory": "Choose a category or a subcategory, not both."}
+            )
+        if target_category and products:
+            raise serializers.ValidationError(
+                {"products": "Product and category targeting cannot be combined."}
+            )
+        if target_subcategory and products:
+            raise serializers.ValidationError(
+                {"products": "Product and subcategory targeting cannot be combined."}
+            )
+        if offer_type != Offer.STANDARD and variants:
+            raise serializers.ValidationError(
+                {"variants": "Variants can only be selected for standard product offers."}
             )
         if offer_type not in {Offer.STANDARD, Offer.COMBO, Offer.MINIMUM_SPEND}:
             raise serializers.ValidationError(
@@ -929,6 +990,10 @@ class OfferSerializer(serializers.ModelSerializer):
         if invalid_variants:
             raise serializers.ValidationError(
                 {"variants": "Selected variants must belong to the selected product."}
+            )
+        if (target_category or target_subcategory) and variants:
+            raise serializers.ValidationError(
+                {"variants": "Variant targeting is only available for product-specific offers."}
             )
         if offer_type == Offer.COMBO and variants:
             raise serializers.ValidationError(

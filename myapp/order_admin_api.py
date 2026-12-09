@@ -2,12 +2,14 @@ from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework import generics, serializers, status
 from rest_framework.views import APIView
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from .models import AdminAuditLog, Order, OrderItem, ProductVariant, ProductVariantUnit
+from .models import AdminAuditLog, Order, OrderItem
+from .inventory import StockIdentityError, restock_order_item, restock_unreturned_order_items
 from .permissions import IsSuperAdmin
 from .package_label import render_package_label
 from .invoice import render_tax_invoice
@@ -133,8 +135,13 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
         input_serializer = OrderAdminUpdateSerializer(order, data=request.data, partial=partial)
         input_serializer.is_valid(raise_exception=True)
         returned_lines = input_serializer.validated_data.pop("returned_items", [])
+        requested_status = input_serializer.validated_data.get("status", order.status)
+        if order.status == "Cancelled" and requested_status != "Cancelled":
+            raise serializers.ValidationError({"status": "A cancelled order cannot be reopened because its stock has already been restored."})
+        if order.status == "Cancelled" and returned_lines:
+            raise serializers.ValidationError({"returned_items": "A cancelled order cannot record additional returns."})
         order_items = list(
-            OrderItem.objects.select_for_update().filter(order_id=order.pk).order_by("id")
+            OrderItem.objects.select_for_update().select_related("product").filter(order_id=order.pk).order_by("id")
         )
         items_by_id = {item.pk: item for item in order_items}
         return_audit_lines = []
@@ -163,28 +170,10 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
                 if order.status not in {"Delivered", "Partially Returned", "Returned"}:
                     raise serializers.ValidationError({"returned_items": "Only delivered orders can be returned. Mark the order as Delivered first."})
 
-                if item.variant_unit_id:
-                    try:
-                        variant_unit = ProductVariantUnit.objects.select_for_update().select_related("variant").get(pk=item.variant_unit_id)
-                    except ProductVariantUnit.DoesNotExist:
-                        raise serializers.ValidationError({"returned_items": f"Could not identify the stock item for {item.product.name}."})
-                    if variant_unit.variant.product_id != item.product_id:
-                        raise serializers.ValidationError({"returned_items": f"Could not identify the stock item for {item.product.name}."})
-                    variant_unit.stock += quantity_to_restock
-                    variant_unit.save(update_fields=("stock",))
-                    variant_label = str(variant_unit)
-                else:
-                    variants = list(ProductVariant.objects.select_for_update().filter(
-                        product_id=item.product_id,
-                        color_id=item.color_id,
-                        price_type="single",
-                    ))
-                    if len(variants) != 1:
-                        raise serializers.ValidationError({"returned_items": f"Could not identify a unique stock item for {item.product.name}."})
-                    variant = variants[0]
-                    variant.stock += quantity_to_restock
-                    variant.save(update_fields=("stock",))
-                    variant_label = str(variant)
+                try:
+                    variant_label = restock_order_item(item, quantity_to_restock)
+                except StockIdentityError as error:
+                    raise serializers.ValidationError({"returned_items": str(error)}) from error
 
                 item.returned_quantity = requested_total
                 item.save(update_fields=("returned_quantity",))
@@ -192,8 +181,7 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
 
         total_quantity = sum(item.quantity for item in order_items)
         total_returned = sum(item.returned_quantity or 0 for item in order_items)
-        requested_status = input_serializer.validated_data.get("status", order.status)
-        if total_returned:
+        if total_returned and requested_status != "Cancelled":
             input_serializer.validated_data["status"] = (
                 "Returned" if total_quantity and total_returned == total_quantity else "Partially Returned"
             )
@@ -203,6 +191,15 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
         previous_status = order.status
         previous_payment_status = order.payment_status
         order = input_serializer.save()
+        cancellation_audit_lines = []
+        if requested_status == "Cancelled" and previous_status != "Cancelled":
+            try:
+                cancellation_audit_lines = restock_unreturned_order_items(order_items)
+            except StockIdentityError as error:
+                raise serializers.ValidationError({"status": str(error)}) from error
+            order.cancelled_at = timezone.now()
+            order.cancelled_by = request.user
+            order.save(update_fields=("cancelled_at", "cancelled_by", "updated_at"))
         if previous_payment_status != "Paid" and order.payment_status == "Paid":
             transaction.on_commit(
                 lambda order_id=order.id: send_paid_invoice_email(order_id)
@@ -216,6 +213,15 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
                 description="Returned items restocked: " + "; ".join(return_audit_lines),
                 ip_address=request.META.get("REMOTE_ADDR"),
             )
+        if cancellation_audit_lines:
+            AdminAuditLog.objects.create(
+                admin_user=request.user,
+                action="restock",
+                entity_type="order",
+                entity_id=str(order.pk),
+                description="Cancelled items restocked: " + "; ".join(cancellation_audit_lines),
+                ip_address=request.META.get("REMOTE_ADDR"),
+            )
         AdminAuditLog.objects.create(
             admin_user=request.user,
             action="update",
@@ -226,14 +232,33 @@ class SuperAdminOrderDetailView(generics.RetrieveUpdateDestroyAPIView):
         )
         return Response(self.get_serializer(order).data)
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
-        order = self.get_object()
+        order = Order.objects.select_for_update().get(pk=self.get_object().pk)
         if order.status != "Cancelled":
+            order_items = list(
+                OrderItem.objects.select_for_update()
+                .select_related("product")
+                .filter(order_id=order.pk)
+                .order_by("id")
+            )
+            try:
+                cancellation_audit_lines = restock_unreturned_order_items(order_items)
+            except StockIdentityError as error:
+                raise serializers.ValidationError({"status": str(error)}) from error
             order.status = "Cancelled"
-            from django.utils import timezone
             order.cancelled_at = timezone.now()
             order.cancelled_by = request.user
             order.save(update_fields=("status", "cancelled_at", "cancelled_by", "updated_at"))
+            if cancellation_audit_lines:
+                AdminAuditLog.objects.create(
+                    admin_user=request.user,
+                    action="restock",
+                    entity_type="order",
+                    entity_id=str(order.pk),
+                    description="Cancelled items restocked: " + "; ".join(cancellation_audit_lines),
+                    ip_address=request.META.get("REMOTE_ADDR"),
+                )
             AdminAuditLog.objects.create(
                 admin_user=request.user,
                 action="cancel",

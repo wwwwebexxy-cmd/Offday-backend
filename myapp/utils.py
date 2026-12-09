@@ -1,14 +1,14 @@
 from decimal import Decimal
 
+from django.db.models import Q
 from django.utils import timezone
 
 def get_offer_for_product(product, variant=None):
     """Return the active dashboard offer applicable to a product/variant.
 
-    New offers are linked through Offer.products and optionally
-    Offer.variants. An empty variant relation means all variants. The old
-    Product.offer relation remains a fallback for existing integrations and
-    legacy records.
+    Standard offers may target products, categories, or subcategories. Product
+    offers can optionally be limited to selected variants. The old
+    Product.offer relation remains a fallback for legacy integrations.
     """
     if not product:
         return None
@@ -16,11 +16,17 @@ def get_offer_for_product(product, variant=None):
     from .models import Offer
 
     product_id = getattr(product, "pk", product)
+    product_record = product if hasattr(product, "category_id") else None
+    if product_record is None:
+        from .models import Product
+        product_record = Product.objects.filter(pk=product_id).only("category_id", "subcategory_id").first()
     today = timezone.now().date()
-    product_offers = Offer.objects.filter(
-        offer_type=Offer.STANDARD,
-        products__pk=product_id,
-    )
+    targets = Q(products__pk=product_id)
+    if product_record and product_record.category_id:
+        targets |= Q(target_category_id=product_record.category_id)
+    if product_record and product_record.subcategory_id:
+        targets |= Q(target_subcategory_id=product_record.subcategory_id)
+    product_offers = Offer.objects.filter(offer_type=Offer.STANDARD).filter(targets).distinct()
 
     if variant is not None:
         variant_id = getattr(variant, "pk", variant)
@@ -455,6 +461,21 @@ def apply_combo_offers(cart_items, unit_prices):
                 "discount_percentage": offer.discount_percentage,
                 "pair_total": pair_total,
                 "quantity": matched_quantity,
+                "line_ids": [left_item.pk, right_item.pk],
+                "line_totals": [
+                    {
+                        "id": left_item.pk,
+                        "total_price": (
+                            left_price * matched_quantity - left_saving
+                        ).quantize(Decimal("0.01")),
+                    },
+                    {
+                        "id": right_item.pk,
+                        "total_price": (
+                            right_price * matched_quantity - right_saving
+                        ).quantize(Decimal("0.01")),
+                    },
+                ],
             }
             for item in (left_item, right_item):
                 if offer.title not in line_offer_titles[item.pk]:

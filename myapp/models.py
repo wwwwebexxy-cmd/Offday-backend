@@ -189,6 +189,20 @@ class Offer(models.Model):
         related_name="offers",
         blank=True,
     )
+    target_category = models.ForeignKey(
+        "Category",
+        related_name="target_offers",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    target_subcategory = models.ForeignKey(
+        "SubCategory",
+        related_name="target_offers",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
     variants = models.ManyToManyField(
         "ProductVariant",
         related_name="offers",
@@ -957,7 +971,7 @@ class UserProfile(models.Model):
         ,null=True
     )
 
-    phone = models.CharField(max_length=15, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
     gender = models.CharField(max_length=20, blank=True)
     date_of_birth = models.DateField(blank=True, null=True)
 

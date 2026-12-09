@@ -11,6 +11,7 @@ import os
 from django.core.files.base import ContentFile
 from django.db.models.fields import NOT_PROVIDED
 from django.db import transaction
+from django.utils import timezone
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import filters, serializers, viewsets
@@ -54,6 +55,7 @@ from .models import (
     WelcomeBonus,
 )
 from .customer_emails import send_paid_invoice_email
+from .inventory import StockIdentityError, restock_unreturned_order_items
 from .sku import assign_generated_variant_sku, assign_generated_variant_unit_sku
 from .permissions import IsSuperAdmin
 from .catalog_pricing import get_product_price_values
@@ -67,6 +69,7 @@ class SuperAdminPagination(PageNumberPagination):
 
 
 class AdminUserSerializer(serializers.ModelSerializer):
+    phone = serializers.SerializerMethodField()
     password = serializers.CharField(
         write_only=True,
         required=False,
@@ -80,6 +83,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
         fields = (
             "id",
             "email",
+            "phone",
             "password",
             "first_name",
             "last_name",
@@ -90,7 +94,13 @@ class AdminUserSerializer(serializers.ModelSerializer):
             "date_joined",
             "last_login",
         )
-        read_only_fields = ("id", "date_joined", "last_login")
+        read_only_fields = ("id", "phone", "date_joined", "last_login")
+
+    def get_phone(self, obj):
+        try:
+            return obj.profile.phone or ""
+        except UserProfile.DoesNotExist:
+            return ""
 
     def validate(self, attrs):
         password = attrs.get("password")
@@ -468,9 +478,12 @@ class AdminModelViewSet(viewsets.ModelViewSet):
 
 
 class AdminUserViewSet(AdminModelViewSet):
-    queryset = User.objects.all().order_by("email")
+    queryset = User.objects.select_related("profile").all().order_by("email")
     serializer_class = AdminUserSerializer
     search_fields = ("email", "first_name", "last_name", "role")
+
+    def get_serializer_class(self):
+        return AdminUserSerializer
 
 
 class AdminBrandViewSet(AdminModelViewSet):
@@ -943,11 +956,41 @@ class AdminOrderViewSet(AdminModelViewSet):
     search_fields = ("user__email", "user__first_name", "stripe_session_id")
     ordering = ("-created_at",)
 
+    @transaction.atomic
     def perform_update(self, serializer):
         if serializer.validated_data.get("status") in {"Partially Returned", "Returned"}:
             raise serializers.ValidationError({"status": "Use the order editor to record returned items and restock inventory."})
-        previous_payment_status = serializer.instance.payment_status
+        order = Order.objects.select_for_update().get(pk=serializer.instance.pk)
+        requested_status = serializer.validated_data.get("status", order.status)
+        if order.status == "Cancelled" and requested_status != "Cancelled":
+            raise serializers.ValidationError({"status": "A cancelled order cannot be reopened because its stock has already been restored."})
+        previous_status = order.status
+        previous_payment_status = order.payment_status
+        serializer.instance = order
         order = serializer.save()
+        if requested_status == "Cancelled" and previous_status != "Cancelled":
+            order_items = list(
+                OrderItem.objects.select_for_update()
+                .select_related("product")
+                .filter(order_id=order.pk)
+                .order_by("id")
+            )
+            try:
+                audit_lines = restock_unreturned_order_items(order_items)
+            except StockIdentityError as error:
+                raise serializers.ValidationError({"status": str(error)}) from error
+            order.cancelled_at = timezone.now()
+            order.cancelled_by = self.request.user
+            order.save(update_fields=("cancelled_at", "cancelled_by", "updated_at"))
+            if audit_lines:
+                AdminAuditLog.objects.create(
+                    admin_user=self.request.user,
+                    action="restock",
+                    entity_type="order",
+                    entity_id=str(order.pk),
+                    description="Cancelled items restocked: " + "; ".join(audit_lines),
+                    ip_address=self.request.META.get("REMOTE_ADDR"),
+                )
         if previous_payment_status != "Paid" and order.payment_status == "Paid":
             transaction.on_commit(
                 lambda order_id=order.id: send_paid_invoice_email(order_id)
@@ -964,6 +1007,8 @@ class AdminOrderViewSet(AdminModelViewSet):
                 "updated_at",
                 "order_confirmation_email_sent_at",
                 "paid_invoice_email_sent_at",
+                "cancelled_at",
+                "cancelled_by",
             )
 
         return OrderAdminSerializer

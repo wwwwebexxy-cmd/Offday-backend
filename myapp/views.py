@@ -33,6 +33,7 @@ from django.middleware.csrf import get_token
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.pagination import PageNumberPagination
 from django.http import HttpResponse, JsonResponse
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -53,6 +54,7 @@ from .models import *
 
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from .permissions import IsSuperAdmin
+from .inventory import StockIdentityError, restock_unreturned_order_items
 
 from rest_framework.decorators import (
     api_view,
@@ -2303,6 +2305,88 @@ def get_minimum_spend_offers(request):
         end_date__gte=today,
     ).order_by("minimum_spend", "-created_at", "-pk")
     return Response(OfferSerializer(offers, many=True).data)
+
+
+@api_view(["GET"])
+def combo_offers(request):
+    """Return only currently active two-product offers for the storefront."""
+    today = timezone.now().date()
+    offers = Offer.objects.filter(
+        offer_type=Offer.COMBO,
+        is_active=True,
+        start_date__lte=today,
+        end_date__gte=today,
+    ).prefetch_related(
+        Prefetch(
+            "products",
+            queryset=Product.objects.filter(is_active=True)
+            .prefetch_related(
+                "variants__images",
+                "variants__sizes__unit",
+                "variants__sizes__unit_type",
+            )
+            .order_by("id"),
+        )
+    ).order_by("-created_at", "-pk")
+
+    result = []
+    for offer in offers:
+        products = list(offer.products.all())
+        if len(products) != 2:
+            continue
+        product_cards = []
+        for product in products:
+            images = [
+                image
+                for variant in product.variants.all()
+                for image in variant.images.all()
+            ]
+            image = next((item for item in images if item.is_primary), None)
+            image = image or (images[0] if images else None)
+            image_url = image.image.url if image else None
+            if image_url:
+                image_url = request.build_absolute_uri(image_url)
+            variant_cards = []
+            for variant in product.variants.all().order_by("id"):
+                variant_images = []
+                for variant_image in variant.images.all():
+                    variant_image_url = request.build_absolute_uri(variant_image.image.url)
+                    variant_images.append({
+                        "image": variant_image_url,
+                        "is_primary": variant_image.is_primary,
+                    })
+                sizes = [
+                    {
+                        "id": size.pk,
+                        "price": size.price,
+                        "stock": size.stock,
+                        "unit": {
+                            "name": size.unit.name if size.unit_id else None,
+                            "unit_type": {
+                                "name": size.unit_type.name if size.unit_type_id else None,
+                            },
+                        },
+                    }
+                    for size in variant.sizes.all().order_by("id")
+                ]
+                variant_cards.append({
+                    "id": variant.pk,
+                    "price_type": variant.price_type,
+                    "price": variant.price,
+                    "stock": variant.stock,
+                    "color": {"id": variant.color_id, "name": variant.color.name} if variant.color_id else None,
+                    "images": variant_images,
+                    "sizes": sizes,
+                })
+            product_cards.append({
+                "id": product.pk,
+                "name": product.name,
+                "image": image_url,
+                "variants": variant_cards,
+            })
+        offer_data = OfferSerializer(offer, context={"request": request}).data
+        result.append({**offer_data, "combo_products": product_cards})
+    return Response(result)
     
 @api_view(["GET"])
 def offer_products(request):
@@ -2332,6 +2416,8 @@ def offer_products(request):
         Q(offers__in=active_offers)
         | Q(variants__offers__in=active_offers)
         | Q(offer__in=active_offers)
+        | Q(category__target_offers__in=active_offers)
+        | Q(subcategory__target_offers__in=active_offers)
     ).select_related(
         "category",
         "subcategory",
@@ -2347,6 +2433,8 @@ def offer_products(request):
                     Q(product__offers__in=all_variant_offers)
                     | Q(offers__in=active_offers)
                     | Q(product__offer__in=active_offers)
+                    | Q(product__category__target_offers__in=all_variant_offers)
+                    | Q(product__subcategory__target_offers__in=all_variant_offers)
                 )
                 .distinct()
             ),
@@ -2744,6 +2832,8 @@ def cancel_order(request, id):
     if error:
         return error
 
+    order = Order.objects.select_for_update().get(pk=order.pk, user_id=request.user.pk)
+
     if order.status not in [
         "Pending",
         "Processing"
@@ -2765,19 +2855,21 @@ def cancel_order(request, id):
             status=400
         )
 
-    for item in order.items.all():
-        if item.variant_unit:
-            item.variant_unit.stock += item.quantity
-            item.variant_unit.save()
-        else:
-            variant = ProductVariant.objects.filter(product=item.product, color=item.color).first()
-            if variant:
-                variant.stock += item.quantity
-                variant.save()
+    items = list(
+        OrderItem.objects.select_for_update()
+        .select_related("product")
+        .filter(order_id=order.pk)
+        .order_by("id")
+    )
+    try:
+        restock_unreturned_order_items(items)
+    except StockIdentityError as stock_error:
+        raise DRFValidationError({"stock": str(stock_error)}) from stock_error
 
     order.status = "Cancelled"
-
-    order.save()
+    order.cancelled_at = timezone.now()
+    order.cancelled_by = request.user
+    order.save(update_fields=("status", "cancelled_at", "cancelled_by", "updated_at"))
 
     return Response(
         {
@@ -3023,21 +3115,6 @@ def update_order_status(request, id):
             status=403
         )
 
-    try:
-
-        order = Order.objects.get(
-            id=id
-        )
-
-    except Order.DoesNotExist:
-
-        return Response(
-            {
-                "error": "Order Not Found"
-            },
-            status=404
-        )
-
     status_value = request.data.get(
         "status"
     )
@@ -3059,9 +3136,10 @@ def update_order_status(request, id):
             status=400
         )
 
-    order.status = status_value
-
-    order.save()
+    try:
+        order = _set_admin_order_status(request, id, status_value)
+    except Order.DoesNotExist:
+        return Response({"error": "Order Not Found"}, status=404)
 
     return Response(
         {
@@ -3069,6 +3147,49 @@ def update_order_status(request, id):
             "status": order.status
         }
     )
+
+
+@transaction.atomic
+def _set_admin_order_status(request, order_id, status_value):
+    if status_value in {"Partially Returned", "Returned"}:
+        raise DRFValidationError({"status": "Use the order editor to record returned items and quantities."})
+
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if order.status == "Cancelled" and status_value != "Cancelled":
+        raise DRFValidationError({"status": "A cancelled order cannot be reopened because its stock has already been restored."})
+
+    audit_lines = []
+    cancelling = status_value == "Cancelled" and order.status != "Cancelled"
+    if cancelling:
+        items = list(
+            OrderItem.objects.select_for_update()
+            .select_related("product")
+            .filter(order_id=order.pk)
+            .order_by("id")
+        )
+        try:
+            audit_lines = restock_unreturned_order_items(items)
+        except StockIdentityError as stock_error:
+            raise DRFValidationError({"stock": str(stock_error)}) from stock_error
+        order.cancelled_at = timezone.now()
+        order.cancelled_by = request.user
+
+    order.status = status_value
+    update_fields = ["status", "updated_at"]
+    if cancelling:
+        update_fields.extend(("cancelled_at", "cancelled_by"))
+    order.save(update_fields=update_fields)
+
+    if audit_lines:
+        AdminAuditLog.objects.create(
+            admin_user=request.user,
+            action="restock",
+            entity_type="order",
+            entity_id=str(order.pk),
+            description="Cancelled items restocked: " + "; ".join(audit_lines),
+            ip_address=request.META.get("REMOTE_ADDR"),
+        )
+    return order
 
 @api_view(["GET"])
 @permission_classes([IsSuperAdmin])
@@ -3383,21 +3504,6 @@ def legacy_update_order_status(request, id):
             status=403
         )
 
-    try:
-
-        order = Order.objects.get(
-            id=id
-        )
-
-    except Order.DoesNotExist:
-
-        return Response(
-            {
-                "message": "Order not found"
-            },
-            status=404
-        )
-
     status_value = request.data.get("status")
 
     if not status_value:
@@ -3428,9 +3534,10 @@ def legacy_update_order_status(request, id):
             status=400
         )
 
-    order.status = status_value
-
-    order.save()
+    try:
+        order = _set_admin_order_status(request, id, status_value)
+    except Order.DoesNotExist:
+        return Response({"message": "Order not found"}, status=404)
 
     return Response(
         {
