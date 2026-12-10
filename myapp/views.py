@@ -53,7 +53,7 @@ from .models import *
 
 
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from .permissions import IsSuperAdmin
+from .permissions import IsSuperAdmin, is_super_admin_user
 from .inventory import StockIdentityError, restock_unreturned_order_items
 
 from rest_framework.decorators import (
@@ -200,7 +200,7 @@ class ThrottledTokenRefreshView(TokenRefreshView):
 
 def _safe_session_user(user):
     """Return only browser-safe, server-derived session information."""
-    is_super_admin = user.role == "Super Admin" and user.is_active
+    is_super_admin = is_super_admin_user(user)
     return {
         "id": user.id,
         "email": user.email,
@@ -317,7 +317,7 @@ def google_login(request):
                 {"detail": "Admin accounts must use the Super Admin login page."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if login_type == "super_admin" and user.role != "Super Admin":
+        if login_type == "super_admin" and not is_super_admin_user(user):
             return Response(
                 {"detail": "Only Super Admin accounts can access this login."},
                 status=status.HTTP_403_FORBIDDEN,
@@ -397,7 +397,7 @@ def login(request):
             {"detail": "Admin accounts must use the Super Admin login page."},
             status=status.HTTP_403_FORBIDDEN,
         )
-    if login_type == "super_admin" and user.role != "Super Admin":
+    if login_type == "super_admin" and not is_super_admin_user(user):
         return Response(
             {"detail": "Only Super Admin accounts can access this login."},
             status=status.HTTP_403_FORBIDDEN,

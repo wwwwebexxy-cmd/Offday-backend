@@ -1,8 +1,17 @@
 from rest_framework.permissions import BasePermission
 
 
+def is_super_admin_user(user):
+    """Recognize active Super Admin role accounts and Django superusers."""
+    return bool(
+        user
+        and user.is_active
+        and (user.role == "Super Admin" or user.is_superuser)
+    )
+
+
 class IsSuperAdmin(BasePermission):
-    """Allow dashboard administration only to users with the exact role."""
+    """Allow dashboard administration to active Super Admin accounts."""
 
     message = "Super Admin access required"
 
@@ -10,6 +19,5 @@ class IsSuperAdmin(BasePermission):
         return bool(
             request.user
             and request.user.is_authenticated
-            and request.user.is_active
-            and request.user.role == "Super Admin"
+            and is_super_admin_user(request.user)
         )

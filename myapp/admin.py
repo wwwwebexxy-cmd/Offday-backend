@@ -5,6 +5,7 @@ from django import forms
 from django.contrib.admin.widgets import FilteredSelectMultiple
 from django.db import transaction
 from .models import *
+from .permissions import is_super_admin_user
 
 admin.site.site_header = "OFFDAY Collections Admin"
 admin.site.site_title = "OFFDAY Collections Admin"
@@ -19,7 +20,7 @@ def _super_admin_site_permission(_site, request):
         and user.is_authenticated
         and user.is_active
         and user.is_staff
-        and user.role == "Super Admin"
+        and is_super_admin_user(user)
     )
 
 
