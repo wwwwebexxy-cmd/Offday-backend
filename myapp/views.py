@@ -1623,7 +1623,7 @@ def add_to_cart(request):
                 main_quantity,
             )
             source_product = main_variant.product
-            combo_partner = None
+            combo_partners = []
             if combo_offer_id:
                 today = timezone.now().date()
                 try:
@@ -1645,28 +1645,33 @@ def add_to_cart(request):
                     raise CartAddError("This combo offer is no longer available.")
 
                 combo_products = list(combo_offer.products.all())
-                combo_partner = next(
-                    (product for product in combo_products if product.pk != source_product.pk),
-                    None,
-                )
+                combo_partners = [product for product in combo_products if product.pk != source_product.pk]
                 if (
-                    len(combo_products) != 2
+                    len(combo_products) < 2
                     or not source_product.is_active
-                    or not combo_partner
-                    or not combo_partner.is_active
+                    or any(not product.is_active for product in combo_partners)
                 ):
                     raise CartAddError("This combo offer is no longer available.")
 
-                partner_variant_id = request.data.get("combo_variant")
-                partner_variant_unit_id = request.data.get("combo_variant_size")
-                partner_variant, partner_unit, _ = _resolve_cart_variant(
-                    partner_variant_id,
-                    partner_variant_unit_id,
-                    main_quantity,
-                    require_variant_unit=True,
-                )
-                if partner_variant.product_id != combo_partner.pk:
-                    raise CartAddError("The selected option does not belong to the combo product.")
+                combo_items = request.data.get("combo_items")
+                if combo_items is None and len(combo_partners) == 1:
+                    combo_items = [{
+                        "variant": request.data.get("combo_variant"),
+                        "variant_size": request.data.get("combo_variant_size"),
+                    }]
+                if not isinstance(combo_items, list) or len(combo_items) != len(combo_partners):
+                    raise CartAddError("Choose one option for every product in this combo.")
+                selected_partners = []
+                for selection in combo_items:
+                    if not isinstance(selection, dict):
+                        raise CartAddError("Invalid combo product selection.")
+                    partner_variant, partner_unit, _ = _resolve_cart_variant(
+                        selection.get("variant"), selection.get("variant_size"), main_quantity,
+                        require_variant_unit=True,
+                    )
+                    selected_partners.append((partner_variant, partner_unit))
+                if {variant.product_id for variant, _ in selected_partners} != {product.pk for product in combo_partners}:
+                    raise CartAddError("Choose one option for each different combo product.")
 
             _add_cart_line(
                 request.user,
@@ -1675,17 +1680,16 @@ def add_to_cart(request):
                 main_quantity,
             )
             main_added = True
-            if combo_partner:
-                _add_cart_line(
-                    request.user,
-                    partner_variant.id,
-                    partner_unit.id if partner_unit else None,
-                    main_quantity,
-                    require_variant_unit=True,
-                )
+            if combo_partners:
+                for partner_variant, partner_unit in selected_partners:
+                    _add_cart_line(
+                        request.user, partner_variant.id,
+                        partner_unit.id if partner_unit else None,
+                        main_quantity, require_variant_unit=True,
+                    )
                 combo_added = True
                 combo_offer_title = combo_offer.title
-                combo_partner_product_id = combo_partner.pk
+                combo_partner_product_id = combo_partners[0].pk
         else:
             if not source_product_id:
                 raise CartAddError("Variant is required")
@@ -1728,6 +1732,7 @@ def add_to_cart(request):
         response["combo_offer"] = {
             "title": combo_offer_title,
             "product": combo_partner_product_id,
+            "products": [product.pk for product in combo_partners],
         }
     if unavailable_related:
         response["message"] = "Some selected related products are no longer available."
@@ -1833,12 +1838,12 @@ def update_combo_cart_quantity(request):
     """Change both SKU quantities in one transaction for a matched combo."""
     try:
         line_ids = request.data.get("line_ids")
-        if not isinstance(line_ids, list) or len(line_ids) != 2:
+        if not isinstance(line_ids, list) or len(line_ids) < 2:
             raise ValueError
         line_ids = [int(value) for value in line_ids]
         offer_id = int(request.data.get("offer_id"))
         delta = int(request.data.get("delta"))
-        if len(set(line_ids)) != 2 or delta == 0:
+        if len(set(line_ids)) != len(line_ids) or delta == 0:
             raise ValueError
     except (TypeError, ValueError):
         return Response({"message": "Invalid combo quantity request"}, status=status.HTTP_400_BAD_REQUEST)
@@ -1849,7 +1854,7 @@ def update_combo_cart_quantity(request):
         .filter(user=request.user, pk__in=line_ids)
         .order_by("pk")
     )
-    if len(lines) != 2:
+    if len(lines) != len(line_ids):
         return Response({"message": "Combo cart items not found"}, status=status.HTTP_404_NOT_FOUND)
 
     today = timezone.now().date()
@@ -1860,7 +1865,7 @@ def update_combo_cart_quantity(request):
         start_date__lte=today,
         end_date__gte=today,
     ).first()
-    if not offer or set(offer.products.values_list("pk", flat=True)) != {line.variant.product_id for line in lines}:
+    if not offer or set(offer.products.values_list("pk", flat=True)) != {line.variant.product_id for line in lines} or len(lines) != len({line.variant.product_id for line in lines}):
         return Response({"message": "This combo offer is no longer available"}, status=status.HTTP_400_BAD_REQUEST)
 
     for line in lines:
@@ -2363,7 +2368,7 @@ def get_minimum_spend_offers(request):
 
 @api_view(["GET"])
 def combo_offers(request):
-    """Return only currently active two-product offers for the storefront."""
+    """Return currently active bundles with at least two sellable products."""
     today = timezone.now().date()
     offers = Offer.objects.filter(
         offer_type=Offer.COMBO,
@@ -2373,7 +2378,7 @@ def combo_offers(request):
     ).prefetch_related(
         Prefetch(
             "products",
-            queryset=Product.objects.filter(is_active=True)
+            queryset=Product.objects
             .prefetch_related(
                 "variants__images",
                 "variants__sizes__unit",
@@ -2386,7 +2391,7 @@ def combo_offers(request):
     result = []
     for offer in offers:
         products = list(offer.products.all())
-        if len(products) != 2:
+        if len(products) < 2 or any(not product.is_active for product in products):
             continue
         product_cards = []
         for product in products:

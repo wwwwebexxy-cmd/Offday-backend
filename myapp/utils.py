@@ -334,7 +334,7 @@ def get_minimum_spend_offer_summary(subtotal):
 
 
 def apply_combo_offers(cart_items, unit_prices):
-    """Apply active two-product combo deals to matching cart quantities.
+    """Apply active bundles containing at least two distinct products.
 
     ``unit_prices`` contains each line's price after standard offers and any
     eligible cart promotion. A combo may set a pair price or discount that
@@ -389,95 +389,83 @@ def apply_combo_offers(cart_items, unit_prices):
     )
     candidates = []
     for offer in offers:
-        pair_products = list(offer.products.all())
-        pair_ids = sorted(product.pk for product in pair_products)
+        bundle_products = list(offer.products.all())
+        bundle_ids = sorted(product.pk for product in bundle_products)
         if (
-            len(pair_ids) != 2
-            or any(not product.is_active for product in pair_products)
-            or not all(product_id in rows_by_product for product_id in pair_ids)
+            len(bundle_ids) < 2
+            or any(not product.is_active for product in bundle_products)
+            or not all(product_id in rows_by_product for product_id in bundle_ids)
         ):
             continue
-        left_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[0]])
-        right_price = max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[pair_ids[1]])
-        pair_price = left_price + right_price
-        possible_savings = combo_saving(offer, pair_price) * min(
-            total_quantity_by_product[pair_ids[0]],
-            total_quantity_by_product[pair_ids[1]],
+        bundle_price = sum(
+            max(Decimal(str(unit_prices.get(item.pk, 0))) for item in rows_by_product[product_id])
+            for product_id in bundle_ids
         )
-        candidates.append((offer, pair_ids, possible_savings))
+        possible_savings = combo_saving(offer, bundle_price) * min(
+            total_quantity_by_product[product_id] for product_id in bundle_ids
+        )
+        candidates.append((offer, bundle_ids, possible_savings))
 
     # Prefer the combo that saves the most for this cart. If multiple active
     # offers save the same amount, use the most recently created one.
     candidates.sort(key=lambda row: (-row[2], -row[0].pk))
-    used_pairs = set()
+    used_bundles = set()
     applied_offers = []
-    for offer, pair_ids, _possible_savings in candidates:
-        pair_key = tuple(pair_ids)
-        if pair_key in used_pairs:
+    for offer, bundle_ids, _possible_savings in candidates:
+        bundle_key = tuple(bundle_ids)
+        if bundle_key in used_bundles:
             continue
-        used_pairs.add(pair_key)
-        left_rows = rows_by_product[pair_ids[0]]
-        right_rows = rows_by_product[pair_ids[1]]
-        left_index = right_index = 0
+        used_bundles.add(bundle_key)
+        row_indexes = {product_id: 0 for product_id in bundle_ids}
         offer_savings = Decimal("0.00")
 
-        while left_index < len(left_rows) and right_index < len(right_rows):
-            left_item = left_rows[left_index]
-            right_item = right_rows[right_index]
-            left_remaining = quantities_left[left_item.pk]
-            right_remaining = quantities_left[right_item.pk]
-            if not left_remaining:
-                left_index += 1
-                continue
-            if not right_remaining:
-                right_index += 1
-                continue
-
-            left_price = Decimal(str(unit_prices.get(left_item.pk, 0))).quantize(Decimal("0.01"))
-            right_price = Decimal(str(unit_prices.get(right_item.pk, 0))).quantize(Decimal("0.01"))
-            pair_price = left_price + right_price
-            saving_per_pair = combo_saving(offer, pair_price)
-            if saving_per_pair <= 0 or pair_price <= 0:
+        while True:
+            selected_rows = []
+            for product_id in bundle_ids:
+                rows = rows_by_product[product_id]
+                while row_indexes[product_id] < len(rows) and not quantities_left[rows[row_indexes[product_id]].pk]:
+                    row_indexes[product_id] += 1
+                if row_indexes[product_id] == len(rows):
+                    break
+                selected_rows.append(rows[row_indexes[product_id]])
+            if len(selected_rows) != len(bundle_ids):
                 break
-
-            matched_quantity = min(left_remaining, right_remaining)
-            left_saving_per_unit = (saving_per_pair * left_price / pair_price).quantize(Decimal("0.01"))
-            right_saving_per_unit = saving_per_pair - left_saving_per_unit
-            left_saving = left_saving_per_unit * matched_quantity
-            right_saving = right_saving_per_unit * matched_quantity
-            line_savings[left_item.pk] += left_saving
-            line_savings[right_item.pk] += right_saving
-            line_totals[left_item.pk] -= left_saving
-            line_totals[right_item.pk] -= right_saving
-            quantities_left[left_item.pk] -= matched_quantity
-            quantities_left[right_item.pk] -= matched_quantity
-            offer_savings += left_saving + right_saving
-            pair_total = (pair_price - saving_per_pair).quantize(Decimal("0.01"))
+            prices = [Decimal(str(unit_prices.get(item.pk, 0))).quantize(Decimal("0.01")) for item in selected_rows]
+            bundle_price = sum(prices, Decimal("0.00"))
+            saving_per_bundle = combo_saving(offer, bundle_price)
+            if saving_per_bundle <= 0 or bundle_price <= 0:
+                break
+            matched_quantity = min(quantities_left[item.pk] for item in selected_rows)
+            savings_per_unit = []
+            remaining_saving = saving_per_bundle
+            for price in prices[:-1]:
+                share = min(remaining_saving, (saving_per_bundle * price / bundle_price).quantize(Decimal("0.01")))
+                savings_per_unit.append(share)
+                remaining_saving -= share
+            savings_per_unit.append(remaining_saving)
+            detail_lines = []
+            for item, price, unit_saving in zip(selected_rows, prices, savings_per_unit):
+                line_saving = unit_saving * matched_quantity
+                line_savings[item.pk] += line_saving
+                line_totals[item.pk] -= line_saving
+                quantities_left[item.pk] -= matched_quantity
+                detail_lines.append({
+                    "id": item.pk,
+                    "total_price": (price * matched_quantity - line_saving).quantize(Decimal("0.01")),
+                })
+            offer_savings += saving_per_bundle * matched_quantity
             offer_detail = {
                 "id": offer.pk,
                 "title": offer.title,
                 "discount_type": offer.discount_type,
                 "combo_price": offer.combo_price,
                 "discount_percentage": offer.discount_percentage,
-                "pair_total": pair_total,
+                "pair_total": (bundle_price - saving_per_bundle).quantize(Decimal("0.01")),
                 "quantity": matched_quantity,
-                "line_ids": [left_item.pk, right_item.pk],
-                "line_totals": [
-                    {
-                        "id": left_item.pk,
-                        "total_price": (
-                            left_price * matched_quantity - left_saving
-                        ).quantize(Decimal("0.01")),
-                    },
-                    {
-                        "id": right_item.pk,
-                        "total_price": (
-                            right_price * matched_quantity - right_saving
-                        ).quantize(Decimal("0.01")),
-                    },
-                ],
+                "line_ids": [item.pk for item in selected_rows],
+                "line_totals": detail_lines,
             }
-            for item in (left_item, right_item):
+            for item in selected_rows:
                 if offer.title not in line_offer_titles[item.pk]:
                     line_offer_titles[item.pk].append(offer.title)
                 line_offer_details[item.pk].append(offer_detail)

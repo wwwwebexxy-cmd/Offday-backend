@@ -936,10 +936,10 @@ class OfferSerializer(serializers.ModelSerializer):
             getattr(instance, "target_subcategory", None),
         )
         if offer_type == Offer.COMBO and (
-            len(products) != 2 or len({product.pk for product in products}) != 2
+            len(products) < 2 or len({product.pk for product in products}) != len(products)
         ):
             raise serializers.ValidationError(
-                {"products": "Select exactly two products for a combo offer."}
+                {"products": "Select at least two different products for a combo offer."}
             )
         if offer_type == Offer.COMBO and not attrs.get("image", getattr(instance, "image", None)):
             raise serializers.ValidationError(
@@ -951,7 +951,7 @@ class OfferSerializer(serializers.ModelSerializer):
             )
         if offer_type == Offer.COMBO and (target_category or target_subcategory):
             raise serializers.ValidationError(
-                {"target_category": "Combo offers target exactly two products, not a category."}
+                {"target_category": "Combo offers target selected products, not a category."}
             )
         if offer_type == Offer.MINIMUM_SPEND and (products or target_category or target_subcategory):
             raise serializers.ValidationError(
@@ -997,7 +997,7 @@ class OfferSerializer(serializers.ModelSerializer):
             )
         if offer_type == Offer.COMBO and variants:
             raise serializers.ValidationError(
-                {"variants": "Combo offers apply to all variants of both products."}
+                {"variants": "Combo offers apply to all variants of every selected product."}
             )
         if offer_type == Offer.MINIMUM_SPEND and variants:
             raise serializers.ValidationError(
@@ -1090,6 +1090,21 @@ class OfferSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"end_date": "Expiry date must be on or after the start date."}
             )
+        is_active = attrs.get("is_active", getattr(instance, "is_active", True))
+        if offer_type == Offer.COMBO and is_active and start_date and end_date:
+            overlapping_combos = Offer.objects.filter(
+                offer_type=Offer.COMBO,
+                is_active=True,
+                start_date__lte=end_date,
+                end_date__gte=start_date,
+                products__in=products,
+            )
+            if instance:
+                overlapping_combos = overlapping_combos.exclude(pk=instance.pk)
+            if overlapping_combos.exists():
+                raise serializers.ValidationError(
+                    {"products": "A selected product is already in another active combo offer for these dates."}
+                )
         return attrs
 
     def get_discount_value(self, obj):
@@ -1706,23 +1721,26 @@ class ProductSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         results = []
         for offer in offers:
-            other_product = next(
-                (product for product in offer.products.all() if product.pk != obj.pk),
-                None,
-            )
-            if not other_product or not other_product.is_active:
+            other_products = [product for product in offer.products.all() if product.pk != obj.pk]
+            if not other_products or any(not product.is_active for product in other_products):
                 continue
-
-            images = [
-                image
-                for variant in other_product.variants.all()
-                for image in variant.images.all()
-            ]
-            image = next((item for item in images if item.is_primary), None)
-            image = image or (images[0] if images else None)
-            image_url = image.image.url if image else None
-            if image_url and request:
-                image_url = request.build_absolute_uri(image_url)
+            partner_data = []
+            for other_product in other_products:
+                images = [image for variant in other_product.variants.all() for image in variant.images.all()]
+                image = next((item for item in images if item.is_primary), None)
+                image = image or (images[0] if images else None)
+                image_url = image.image.url if image else None
+                if image_url and request:
+                    image_url = request.build_absolute_uri(image_url)
+                partner_data.append({
+                    "id": other_product.pk,
+                    "name": other_product.name,
+                    "image": image_url,
+                    "shipping_fee": other_product.shipping_fee,
+                    "variants": ProductVariantSerializer(
+                        other_product.variants.all(), many=True, context=self.context,
+                    ).data,
+                })
 
             results.append({
                 "id": offer.pk,
@@ -1731,17 +1749,8 @@ class ProductSerializer(serializers.ModelSerializer):
                 "combo_price": offer.combo_price,
                 "discount_type": offer.discount_type,
                 "discount_percentage": offer.discount_percentage,
-                "other_product": {
-                    "id": other_product.pk,
-                    "name": other_product.name,
-                    "image": image_url,
-                    "shipping_fee": other_product.shipping_fee,
-                    "variants": ProductVariantSerializer(
-                        other_product.variants.all(),
-                        many=True,
-                        context=self.context,
-                    ).data,
-                },
+                "other_product": partner_data[0],
+                "other_products": partner_data,
             })
         return results
 
