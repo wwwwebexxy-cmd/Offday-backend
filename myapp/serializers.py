@@ -533,7 +533,7 @@ class CartSerializer(serializers.ModelSerializer):
         return obj.variant_unit.unit.unit_type.name if obj.variant_unit and obj.variant_unit.unit and getattr(obj.variant_unit.unit, 'unit_type', None) else None
 
     def get_stock(self, obj):
-        return obj.variant_unit.stock if obj.variant_unit else 0
+        return obj.variant_unit.stock if obj.variant.price_type == "multiple" and obj.variant_unit else obj.variant.stock
 
     discounted_price = serializers.SerializerMethodField()
 

@@ -33,6 +33,7 @@ urlpatterns = [
     path("cart/add/", views.add_to_cart),
     path("cart/",views.get_cart),
     path("cart/update/<int:id>/", views.update_cart_quantity),
+    path("cart/update-combo/", views.update_combo_cart_quantity),
     path("cart/remove/<int:id>/", views.remove_cart_item),
     path("offer-status/", views.offer_status),
     path("offers/",views.get_offers),

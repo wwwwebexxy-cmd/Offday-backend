@@ -1828,6 +1828,60 @@ def get_cart(request):
     )
 @api_view(["PATCH"])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
+def update_combo_cart_quantity(request):
+    """Change both SKU quantities in one transaction for a matched combo."""
+    try:
+        line_ids = request.data.get("line_ids")
+        if not isinstance(line_ids, list) or len(line_ids) != 2:
+            raise ValueError
+        line_ids = [int(value) for value in line_ids]
+        offer_id = int(request.data.get("offer_id"))
+        delta = int(request.data.get("delta"))
+        if len(set(line_ids)) != 2 or delta == 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return Response({"message": "Invalid combo quantity request"}, status=status.HTTP_400_BAD_REQUEST)
+
+    lines = list(
+        Cart.objects.select_for_update()
+        .select_related("variant", "variant_unit")
+        .filter(user=request.user, pk__in=line_ids)
+        .order_by("pk")
+    )
+    if len(lines) != 2:
+        return Response({"message": "Combo cart items not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    today = timezone.now().date()
+    offer = Offer.objects.filter(
+        pk=offer_id,
+        offer_type=Offer.COMBO,
+        is_active=True,
+        start_date__lte=today,
+        end_date__gte=today,
+    ).first()
+    if not offer or set(offer.products.values_list("pk", flat=True)) != {line.variant.product_id for line in lines}:
+        return Response({"message": "This combo offer is no longer available"}, status=status.HTTP_400_BAD_REQUEST)
+
+    for line in lines:
+        next_quantity = line.quantity + delta
+        stock = line.variant_unit.stock if line.variant.price_type == "multiple" and line.variant_unit else line.variant.stock
+        if next_quantity < 0:
+            return Response({"message": "Combo quantity cannot be negative"}, status=status.HTTP_400_BAD_REQUEST)
+        if next_quantity > stock:
+            return Response({"message": f"Only {stock} items available for {line.variant.product.name}"}, status=status.HTTP_400_BAD_REQUEST)
+
+    for line in lines:
+        line.quantity += delta
+        if line.quantity == 0:
+            line.delete()
+        else:
+            line.save(update_fields=("quantity",))
+    return Response({"message": "Combo quantity updated successfully"})
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
 def update_cart_quantity(request, id):
     cart, error = _owned_object_or_error(Cart, id, request.user, label="Cart item")
     if error:
@@ -2348,6 +2402,7 @@ def combo_offers(request):
                 image_url = request.build_absolute_uri(image_url)
             variant_cards = []
             for variant in product.variants.all().order_by("id"):
+                standard_offer = get_offer_for_product(product, variant)
                 variant_images = []
                 for variant_image in variant.images.all():
                     variant_image_url = request.build_absolute_uri(variant_image.image.url)
@@ -2359,6 +2414,7 @@ def combo_offers(request):
                     {
                         "id": size.pk,
                         "price": size.price,
+                        "discounted_price": calculate_offer_price(size.price or 0, standard_offer),
                         "stock": size.stock,
                         "unit": {
                             "name": size.unit.name if size.unit_id else None,
@@ -2373,6 +2429,7 @@ def combo_offers(request):
                     "id": variant.pk,
                     "price_type": variant.price_type,
                     "price": variant.price,
+                    "discounted_price": calculate_offer_price(variant.price or 0, standard_offer) if variant.price_type == "single" else None,
                     "stock": variant.stock,
                     "color": {"id": variant.color_id, "name": variant.color.name} if variant.color_id else None,
                     "images": variant_images,
