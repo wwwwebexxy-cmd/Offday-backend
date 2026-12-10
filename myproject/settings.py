@@ -259,7 +259,12 @@ CORS_ALLOWED_ORIGINS = [origin.strip().rstrip("/") for origin in _storefront_ori
 # Local Vite development uses HTTP localhost origins. Keep these confined to
 # DEBUG builds; production remains an explicit HTTPS storefront allowlist.
 if DEBUG:
-    for _local_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+    for _local_origin in (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ):
         if _local_origin not in CORS_ALLOWED_ORIGINS:
             CORS_ALLOWED_ORIGINS.append(_local_origin)
 CORS_ALLOW_ALL_ORIGINS = False
