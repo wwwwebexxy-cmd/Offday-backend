@@ -264,13 +264,12 @@ def calculate_minimum_spend_discount(subtotal, offer):
     return min(max(requested, Decimal("0.00")), subtotal).quantize(Decimal("0.01"))
 
 
-def get_minimum_spend_offer_summary(subtotal):
-    """Return the best active cart threshold offer and its current progress.
+def get_minimum_spend_offer_summaries(subtotal):
+    """Return every active spend offer with its own eligibility and saving.
 
-    The minimum is measured on the merchandise subtotal after item/cart
-    promotions and before shipping. Only one minimum-spend offer is applied:
-    the offer with the greatest saving once eligible, otherwise the nearest
-    upcoming threshold.
+    Thresholds and percentage savings use the merchandise subtotal after
+    item/cart promotions and before shipping. Each qualifying offer applies
+    once. The combined saving cannot exceed that subtotal.
     """
     from .models import Offer
 
@@ -284,53 +283,44 @@ def get_minimum_spend_offer_summary(subtotal):
             end_date__gte=today,
         ).order_by("minimum_spend", "-created_at", "-pk")
     )
-    if not offers:
+    remaining_subtotal = subtotal
+    summaries = []
+    for offer in offers:
+        minimum_spend = Decimal(str(offer.minimum_spend or 0)).quantize(Decimal("0.01"))
+        qualified = subtotal >= minimum_spend
+        available_discount = calculate_minimum_spend_discount(subtotal, offer) if qualified else Decimal("0.00")
+        discount_amount = min(available_discount, remaining_subtotal)
+        remaining_subtotal -= discount_amount
+        summaries.append({
+            "id": offer.pk,
+            "title": offer.title,
+            "minimum_spend": minimum_spend,
+            "discount_type": offer.discount_type,
+            "discount_value": (
+                offer.fixed_amount
+                if offer.discount_type == Offer.DISCOUNT_FIXED
+                else offer.discount_percentage
+            ),
+            "qualified": qualified,
+            "remaining_amount": max(minimum_spend - subtotal, Decimal("0.00")).quantize(Decimal("0.01")),
+            "available_discount_amount": available_discount,
+            "discount_amount": discount_amount,
+            "applied": discount_amount > 0,
+        })
+    return summaries
+
+
+def get_minimum_spend_offer_summary(subtotal, summaries=None):
+    """Keep the single featured offer for older cart clients."""
+    summaries = get_minimum_spend_offer_summaries(subtotal) if summaries is None else summaries
+    if not summaries:
         return None
-
-    qualified = [
-        offer for offer in offers
-        if subtotal >= Decimal(str(offer.minimum_spend or 0))
-    ]
+    qualified = [offer for offer in summaries if offer["qualified"]]
     if qualified:
-        offer = max(
-            qualified,
-            key=lambda item: (
-                calculate_minimum_spend_discount(subtotal, item),
-                Decimal(str(item.minimum_spend or 0)),
-                item.pk,
-            ),
-        )
-    else:
-        offer = min(
-            offers,
-            key=lambda item: (
-                Decimal(str(item.minimum_spend or 0)),
-                -calculate_minimum_spend_discount(subtotal, item),
-                -item.pk,
-            ),
-        )
-
-    minimum_spend = Decimal(str(offer.minimum_spend or 0)).quantize(Decimal("0.01"))
-    is_qualified = offer in qualified
-    discount_value = (
-        offer.fixed_amount
-        if offer.discount_type == Offer.DISCOUNT_FIXED
-        else offer.discount_percentage
-    )
-    return {
-        "id": offer.pk,
-        "title": offer.title,
-        "minimum_spend": minimum_spend,
-        "discount_type": offer.discount_type,
-        "discount_value": discount_value,
-        "qualified": is_qualified,
-        "remaining_amount": max(minimum_spend - subtotal, Decimal("0.00")).quantize(Decimal("0.01")),
-        "discount_amount": (
-            calculate_minimum_spend_discount(subtotal, offer)
-            if is_qualified
-            else Decimal("0.00")
-        ),
-    }
+        return max(qualified, key=lambda offer: (
+            offer["available_discount_amount"], offer["minimum_spend"], offer["id"],
+        ))
+    return summaries[0]
 
 
 def apply_combo_offers(cart_items, unit_prices):

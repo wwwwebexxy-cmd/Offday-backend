@@ -77,6 +77,7 @@ from .utils import (
     apply_combo_offers,
     get_offer_for_product,
     get_minimum_spend_offer_summary,
+    get_minimum_spend_offer_summaries,
 )
 from .auth_cookies import auth_cookie_names, clear_auth_cookies, normalize_auth_scope, set_auth_cookies
 from .authentication import enforce_csrf
@@ -1806,11 +1807,10 @@ def get_cart(request):
             "has_offer": bool(row.get("has_offer") or item_pricing["combo_discount"]),
         })
 
-    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"])
-    minimum_spend_discount = (
-        minimum_spend_offer["discount_amount"]
-        if minimum_spend_offer
-        else Decimal("0.00")
+    minimum_spend_offers = get_minimum_spend_offer_summaries(combo_pricing["subtotal"])
+    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"], minimum_spend_offers)
+    minimum_spend_discount = sum(
+        (offer["discount_amount"] for offer in minimum_spend_offers), Decimal("0.00")
     )
     totals = calculate_order_total(
         combo_pricing["subtotal"] - minimum_spend_discount,
@@ -1828,6 +1828,7 @@ def get_cart(request):
             "combo_offers_applied": combo_pricing["offers"],
             "minimum_spend_discount": minimum_spend_discount,
             "minimum_spend_offer": minimum_spend_offer,
+            "minimum_spend_offers": minimum_spend_offers,
         },
         status=status.HTTP_200_OK
     )
@@ -1972,11 +1973,10 @@ def update_cart_quantity(request, id):
         "total_price",
         Decimal("0.00"),
     )
-    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"])
-    minimum_spend_discount = (
-        minimum_spend_offer["discount_amount"]
-        if minimum_spend_offer
-        else Decimal("0.00")
+    minimum_spend_offers = get_minimum_spend_offer_summaries(combo_pricing["subtotal"])
+    minimum_spend_offer = get_minimum_spend_offer_summary(combo_pricing["subtotal"], minimum_spend_offers)
+    minimum_spend_discount = sum(
+        (offer["discount_amount"] for offer in minimum_spend_offers), Decimal("0.00")
     )
     totals = calculate_order_total(
         combo_pricing["subtotal"] - minimum_spend_discount,
@@ -2009,6 +2009,7 @@ def update_cart_quantity(request, id):
             "minimum_spend_discount": minimum_spend_discount,
 
             "minimum_spend_offer": minimum_spend_offer,
+            "minimum_spend_offers": minimum_spend_offers,
 
             "total":
             totals["total"],
@@ -2159,11 +2160,10 @@ def place_order(request):
 
     combo_pricing = apply_combo_offers(cart_items, base_unit_prices)
     pre_threshold_subtotal = combo_pricing["subtotal"]
-    minimum_spend_offer = get_minimum_spend_offer_summary(pre_threshold_subtotal)
-    minimum_spend_discount = (
-        minimum_spend_offer["discount_amount"]
-        if minimum_spend_offer
-        else Decimal("0.00")
+    minimum_spend_offers = get_minimum_spend_offer_summaries(pre_threshold_subtotal)
+    minimum_spend_offer = get_minimum_spend_offer_summary(pre_threshold_subtotal, minimum_spend_offers)
+    minimum_spend_discount = sum(
+        (offer["discount_amount"] for offer in minimum_spend_offers), Decimal("0.00")
     )
     discounted_subtotal = pre_threshold_subtotal - minimum_spend_discount
     discount_total = max(
@@ -2284,6 +2284,9 @@ def place_order(request):
 
             "minimum_spend_offer":
             minimum_spend_offer,
+
+            "minimum_spend_offers":
+            minimum_spend_offers,
 
             "payment_status":
             order.payment_status,
