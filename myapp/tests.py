@@ -171,26 +171,26 @@ class TrustBenefitApiTests(TestCase):
         )
 
 
-@override_settings(SECURE_SSL_REDIRECT=False, WHATSAPP_ONLY_CHECKOUT=True)
-class WhatsAppOnlyCheckoutTests(TestCase):
+@override_settings(SECURE_SSL_REDIRECT=False)
+class CashOnDeliveryCheckoutTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.customer = User.objects.create_user(
-            email="whatsapp-checkout-customer@example.invalid",
+            email="cod-checkout-customer@example.invalid",
             password="CustomerPass123!",
             role="Customer",
         )
         self.client.force_authenticate(user=self.customer)
 
-    def test_rejects_cash_on_delivery_orders(self):
+    def test_accepts_cash_on_delivery_as_the_available_payment_method(self):
         response = self.client.post(
             "/place-order/",
             {"payment_method": "COD"},
             format="json",
         )
 
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("WhatsApp", response.data["message"])
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data["message"], "Address not found")
 
     def test_rejects_stripe_orders(self):
         response = self.client.post(
@@ -200,18 +200,7 @@ class WhatsAppOnlyCheckoutTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("WhatsApp", response.data["message"])
-
-    def test_whatsapp_orders_pass_payment_policy_before_address_validation(self):
-        response = self.client.post(
-            "/place-order/",
-            {"payment_method": "WHATSAPP"},
-            format="json",
-        )
-
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.data["message"], "Address not found")
-
+        self.assertIn("Cash on Delivery", response.data["message"])
 
 @override_settings(SECURE_SSL_REDIRECT=False, GOOGLE_CLIENT_ID="test-google-client-id")
 class SecurityBoundaryTests(TestCase):

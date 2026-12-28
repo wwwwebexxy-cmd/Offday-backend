@@ -234,8 +234,6 @@ def _order_address_lines(order):
 
 
 def _order_payment_lines(order):
-    if order.payment_method == "WHATSAPP":
-        return ["WhatsApp order", "Payment to be confirmed"]
     return ["Cash on Delivery", "Payment on delivery"]
 
 
@@ -879,13 +877,13 @@ def _invoice_email_text(order, name, invoice_number, items):
 
 
 def send_order_confirmation_email(order_id):
-    """Send the pending COD/WhatsApp order confirmation once."""
+    """Send the pending cash-on-delivery order confirmation once."""
     with transaction.atomic():
         order = _get_order(order_id)
         if (
             order.order_confirmation_email_sent_at
             or not order.user.email
-            or order.payment_method not in {"COD", "WHATSAPP"}
+            or order.payment_method != "COD"
         ):
             return False
 
@@ -965,6 +963,6 @@ def send_customer_order_email(order_id):
     order = Order.objects.only("payment_method", "payment_status").get(pk=order_id)
     if order.payment_status == "Paid":
         return send_paid_invoice_email(order_id)
-    if order.payment_method in {"COD", "WHATSAPP"}:
+    if order.payment_method == "COD":
         return send_order_confirmation_email(order_id)
     return False

@@ -2029,10 +2029,9 @@ from .order_notifications import send_order_notifications
 def place_order(request):
 
     payment_method = str(request.data.get("payment_method") or "").strip().upper()
-    allowed_payment_methods = {"WHATSAPP"} if settings.WHATSAPP_ONLY_CHECKOUT else {"COD", "WHATSAPP"}
-    if payment_method not in allowed_payment_methods:
+    if payment_method != "COD":
         return Response(
-            {"message": "WhatsApp is currently the only available checkout method."},
+            {"message": "Cash on Delivery is the only available checkout method."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 

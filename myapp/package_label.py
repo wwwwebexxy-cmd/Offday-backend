@@ -411,14 +411,14 @@ def render_package_label(order):
         y -= row_height + 3
 
     collection_label = (
-        "COD / WHATSAPP ORDER" if order.payment_method in ("COD", "WHATSAPP") else "PREPAID ORDER"
+        "CASH ON DELIVERY" if order.payment_method == "COD" else "PREPAID ORDER"
     )
     payment_label = "PAID" if str(order.payment_status).strip().lower() == "paid" else "UNPAID"
     pdf.setFillColor(INK)
     pdf.setFont("Helvetica-Bold", 7.5)
     pdf.drawCentredString(x + 66, lower_bottom + 31, collection_label)
     pdf.drawCentredString(x + 66, lower_bottom + 19, f"PAYMENT: {payment_label}")
-    if order.payment_method in ("COD", "WHATSAPP") and order.payment_status != "Paid":
+    if order.payment_method == "COD" and order.payment_status != "Paid":
         amount = f"AED {order.total_amount:,.2f}"
     else:
         amount = "PAID"
