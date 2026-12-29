@@ -2035,6 +2035,8 @@ class MyOrderSerializer(
 
             "payment_status",
 
+            "payment_method",
+
             "total_amount",
 
             "total_items",
